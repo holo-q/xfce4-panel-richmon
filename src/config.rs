@@ -77,9 +77,43 @@ pub enum DataSource {
         interface: String,
         signal: String,
     },
+
+    /// Post monitor - event-driven blinker
+    ///
+    /// Static label/icon that blinks on signal. For notification-style indicators.
+    /// Signal via FIFO: echo "#ff0000" > /tmp/richmon-post-<channel>
+    /// Or just: echo "" > /tmp/richmon-post-<channel> (uses default_color)
+    ///
+    /// Gamedev juice: rapid successive signals show as distinct blinks via
+    /// brief off-buffer state between blinks.
+    Post {
+        /// Channel name (FIFO created at /tmp/richmon-post-<channel>)
+        channel: String,
+        /// Static label text (pango markup supported)
+        label: String,
+        /// Optional icon name
+        #[serde(default)]
+        icon: Option<String>,
+        /// Default blink color (when signal doesn't specify)
+        #[serde(default = "default_post_color")]
+        default_color: String,
+        /// Idle/dim color
+        #[serde(default = "default_idle_color")]
+        idle_color: String,
+        /// Blink on duration in ms
+        #[serde(default = "default_blink_on")]
+        blink_on_ms: u32,
+        /// Blink off buffer duration in ms (for double-tap juice)
+        #[serde(default = "default_blink_off")]
+        blink_off_ms: u32,
+    },
 }
 
 fn default_interval() -> u32 { 30000 }
+fn default_post_color() -> String { "#e92020".to_string() }
+fn default_idle_color() -> String { "#666666".to_string() }
+fn default_blink_on() -> u32 { 450 }
+fn default_blink_off() -> u32 { 75 }
 fn default_debounce() -> u32 { 100 }
 fn default_bus() -> String { "session".to_string() }
 

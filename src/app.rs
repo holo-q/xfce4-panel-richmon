@@ -4,6 +4,7 @@
 
 use gtk::prelude::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::xfce::XfcePanelPlugin;
@@ -11,6 +12,37 @@ use crate::config::{Config, DataSource};
 use crate::ui::PanelWidget;
 use crate::exec::{CommandRunner, DbusEvent, DbusManager, DbusSpec, FileChangeEvent, FileWatcherManager, StreamEvent, StreamManager};
 use crate::output::{Parser, ParsedOutput};
+
+/// Post monitor blink state machine
+///
+/// State transitions:
+/// - IDLE --[signal]--> BLINK_ON (start timer)
+/// - BLINK_ON --[timeout]--> IDLE
+/// - BLINK_ON --[signal]--> BLINK_OFF_BUFFER (double-tap juice: brief off before new blink)
+/// - BLINK_OFF_BUFFER --[timeout]--> BLINK_ON
+#[derive(Debug, Clone, PartialEq)]
+pub enum PostBlinkState {
+    /// Idle - showing dim/idle color
+    Idle,
+    /// Blink on - showing active color
+    BlinkOn { color: String },
+    /// Brief off buffer between rapid signals (double-tap juice)
+    BlinkOffBuffer { pending_color: String },
+}
+
+/// Post monitor state
+#[derive(Debug)]
+pub struct PostState {
+    pub blink_state: PostBlinkState,
+    pub label: String,
+    pub icon: Option<String>,
+    pub default_color: String,
+    pub idle_color: String,
+    pub blink_on_ms: u32,
+    pub blink_off_ms: u32,
+    /// Active timer source ID (if any)
+    pub timer_id: Option<glib::SourceId>,
+}
 
 /// Application events
 #[derive(Debug)]
@@ -27,6 +59,10 @@ pub enum AppEvent {
     StreamData(StreamEvent),
     /// D-Bus signal received
     DbusSignal(DbusEvent),
+    /// Post monitor signal received (color can be empty for default)
+    PostSignal { item_id: String, color: Option<String> },
+    /// Post blink timer expired
+    PostBlinkTimeout { item_id: String },
     /// Manual refresh requested (via remote-event)
     Refresh,
     /// Panel orientation changed
@@ -48,9 +84,11 @@ pub struct AppState {
     pub orientation: gtk::Orientation,
     pub size: i32,
     /// Parsed output per item (keyed by item id)
-    pub item_outputs: std::collections::HashMap<String, ParsedOutput>,
+    pub item_outputs: HashMap<String, ParsedOutput>,
     /// Last error per item
-    pub item_errors: std::collections::HashMap<String, String>,
+    pub item_errors: HashMap<String, String>,
+    /// Post monitor states (keyed by item id)
+    pub post_states: HashMap<String, PostState>,
 }
 
 /// Main application
@@ -84,8 +122,9 @@ impl App {
             config_path,
             orientation: plugin.orientation(),
             size: plugin.size(),
-            item_outputs: std::collections::HashMap::new(),
-            item_errors: std::collections::HashMap::new(),
+            item_outputs: HashMap::new(),
+            item_errors: HashMap::new(),
+            post_states: HashMap::new(),
         }));
 
         // Create message channel
@@ -219,6 +258,12 @@ impl App {
                 self.state.borrow_mut().item_errors.remove(&dbus_event.item_id);
                 self.widget.render_all(&self.state.borrow());
             }
+            AppEvent::PostSignal { item_id, color } => {
+                self.handle_post_signal(&item_id, color);
+            }
+            AppEvent::PostBlinkTimeout { item_id } => {
+                self.handle_post_timeout(&item_id);
+            }
             AppEvent::OrientationChanged(orientation) => {
                 self.state.borrow_mut().orientation = orientation;
                 self.widget.set_orientation(orientation);
@@ -283,6 +328,10 @@ impl App {
             DataSource::Dbus { .. } => {
                 // D-Bus sources are event-driven - they don't poll.
                 // Data arrives via DbusManager and DbusSignal events.
+            }
+            DataSource::Post { .. } => {
+                // Post monitors are event-driven - they don't poll.
+                // Data arrives via FIFO and PostSignal events.
             }
         }
     }
@@ -447,6 +496,106 @@ impl App {
                 }
             }
         }
+
+        // Set up Post monitor FIFOs and initialize states
+        for item in &items {
+            if let DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms } = &item.source {
+                let fifo_path = format!("/tmp/richmon-post-{}", channel);
+
+                // Initialize PostState
+                let post_state = PostState {
+                    blink_state: PostBlinkState::Idle,
+                    label: label.clone(),
+                    icon: icon.clone(),
+                    default_color: default_color.clone(),
+                    idle_color: idle_color.clone(),
+                    blink_on_ms: *blink_on_ms,
+                    blink_off_ms: *blink_off_ms,
+                    timer_id: None,
+                };
+
+                app.borrow().state.borrow_mut().post_states.insert(item.id.clone(), post_state);
+
+                // Initialize output with idle state
+                {
+                    let text = format!(
+                        "<span foreground=\"{}\">{}</span>",
+                        idle_color,
+                        label
+                    );
+
+                    let output = ParsedOutput {
+                        text: Some(text),
+                        icon: icon.clone(),
+                        ..Default::default()
+                    };
+                    app.borrow().state.borrow_mut().item_outputs.insert(item.id.clone(), output);
+                }
+
+                // Create FIFO if it doesn't exist
+                let fifo_path_buf = std::path::PathBuf::from(&fifo_path);
+                if !fifo_path_buf.exists() {
+                    if let Err(e) = nix::unistd::mkfifo(&fifo_path_buf, nix::sys::stat::Mode::from_bits_truncate(0o644)) {
+                        // EEXIST is fine - FIFO already exists
+                        if e != nix::errno::Errno::EEXIST {
+                            tracing::error!("Failed to create FIFO {}: {}", fifo_path, e);
+                            continue;
+                        }
+                    }
+                }
+
+                // Spawn reader thread for the FIFO
+                let tx = app.borrow().tx.clone();
+                let item_id = item.id.clone();
+                let fifo_path_clone = fifo_path.clone();
+
+                std::thread::spawn(move || {
+                    use std::io::{BufRead, BufReader};
+
+                    loop {
+                        // Open FIFO (blocks until writer connects)
+                        let file = match std::fs::File::open(&fifo_path_clone) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                tracing::error!("Failed to open FIFO {}: {}", fifo_path_clone, e);
+                                std::thread::sleep(std::time::Duration::from_secs(1));
+                                continue;
+                            }
+                        };
+
+                        let reader = BufReader::new(file);
+                        for line in reader.lines() {
+                            match line {
+                                Ok(data) => {
+                                    let data = data.trim();
+                                    // Parse color if provided, or None for default
+                                    let color = if data.is_empty() || !data.starts_with('#') {
+                                        None
+                                    } else {
+                                        Some(data.to_string())
+                                    };
+
+                                    if tx.send(AppEvent::PostSignal {
+                                        item_id: item_id.clone(),
+                                        color,
+                                    }).is_err() {
+                                        // Channel closed, exit thread
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("Error reading from FIFO {}: {}", fifo_path_clone, e);
+                                    break;
+                                }
+                            }
+                        }
+                        // File closed (writer disconnected), loop to reopen
+                    }
+                });
+
+                tracing::info!("Post monitor '{}' listening on {}", item.id, fifo_path);
+            }
+        }
     }
 
     /// Stop all timers (simplified - just clears the legacy timer)
@@ -516,6 +665,138 @@ impl App {
                 eprintln!("richmon: failed to save config: {}", e);
             }
         }
+    }
+
+    /// Handle post signal - implements blink state machine
+    ///
+    /// State transitions:
+    /// - IDLE --[signal]--> BLINK_ON
+    /// - BLINK_ON --[signal]--> BLINK_OFF_BUFFER (double-tap juice)
+    /// - BLINK_OFF_BUFFER stays in buffer, pending_color updated
+    fn handle_post_signal(&mut self, item_id: &str, color: Option<String>) {
+        let mut state = self.state.borrow_mut();
+        let Some(post_state) = state.post_states.get_mut(item_id) else {
+            tracing::warn!("Post signal for unknown item: {}", item_id);
+            return;
+        };
+
+        // Determine color to use
+        let blink_color = color.unwrap_or_else(|| post_state.default_color.clone());
+
+        // Cancel any existing timer
+        if let Some(timer_id) = post_state.timer_id.take() {
+            timer_id.remove();
+        }
+
+        match &post_state.blink_state {
+            PostBlinkState::Idle => {
+                // Transition to BLINK_ON
+                post_state.blink_state = PostBlinkState::BlinkOn { color: blink_color };
+                let duration = post_state.blink_on_ms;
+                let tx = self.tx.clone();
+                let id = item_id.to_string();
+
+                post_state.timer_id = Some(glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(duration as u64),
+                    move || {
+                        tx.send(AppEvent::PostBlinkTimeout { item_id: id }).ok();
+                    },
+                ));
+            }
+            PostBlinkState::BlinkOn { .. } => {
+                // Double-tap juice: transition to BLINK_OFF_BUFFER
+                post_state.blink_state = PostBlinkState::BlinkOffBuffer { pending_color: blink_color };
+                let duration = post_state.blink_off_ms;
+                let tx = self.tx.clone();
+                let id = item_id.to_string();
+
+                post_state.timer_id = Some(glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(duration as u64),
+                    move || {
+                        tx.send(AppEvent::PostBlinkTimeout { item_id: id }).ok();
+                    },
+                ));
+            }
+            PostBlinkState::BlinkOffBuffer { .. } => {
+                // Already in buffer, just update the pending color
+                post_state.blink_state = PostBlinkState::BlinkOffBuffer { pending_color: blink_color };
+                // Timer continues running
+            }
+        }
+
+        // Update the rendered output
+        drop(state);
+        self.update_post_output(item_id);
+        self.widget.render_all(&self.state.borrow());
+    }
+
+    /// Handle post blink timeout
+    fn handle_post_timeout(&mut self, item_id: &str) {
+        let mut state = self.state.borrow_mut();
+        let Some(post_state) = state.post_states.get_mut(item_id) else {
+            return;
+        };
+
+        post_state.timer_id = None;
+
+        match &post_state.blink_state {
+            PostBlinkState::BlinkOn { .. } => {
+                // Timeout from BLINK_ON -> IDLE
+                post_state.blink_state = PostBlinkState::Idle;
+            }
+            PostBlinkState::BlinkOffBuffer { pending_color } => {
+                // Timeout from BLINK_OFF_BUFFER -> BLINK_ON with pending color
+                let color = pending_color.clone();
+                post_state.blink_state = PostBlinkState::BlinkOn { color };
+                let duration = post_state.blink_on_ms;
+                let tx = self.tx.clone();
+                let id = item_id.to_string();
+
+                post_state.timer_id = Some(glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(duration as u64),
+                    move || {
+                        tx.send(AppEvent::PostBlinkTimeout { item_id: id }).ok();
+                    },
+                ));
+            }
+            PostBlinkState::Idle => {
+                // Shouldn't happen, but safe to ignore
+            }
+        }
+
+        // Update the rendered output
+        drop(state);
+        self.update_post_output(item_id);
+        self.widget.render_all(&self.state.borrow());
+    }
+
+    /// Update ParsedOutput for a post monitor based on its current blink state
+    fn update_post_output(&self, item_id: &str) {
+        let mut state = self.state.borrow_mut();
+        let Some(post_state) = state.post_states.get(item_id) else {
+            return;
+        };
+
+        let (color, is_active) = match &post_state.blink_state {
+            PostBlinkState::Idle => (post_state.idle_color.clone(), false),
+            PostBlinkState::BlinkOn { color } => (color.clone(), true),
+            PostBlinkState::BlinkOffBuffer { .. } => (post_state.idle_color.clone(), false),
+        };
+
+        // Build pango markup with color
+        let text = format!(
+            "<span foreground=\"{}\">{}</span>",
+            color,
+            post_state.label
+        );
+
+        let output = ParsedOutput {
+            text: Some(text),
+            icon: post_state.icon.clone(),
+            ..Default::default()
+        };
+
+        state.item_outputs.insert(item_id.to_string(), output);
     }
 
     /// Cleanup before exit

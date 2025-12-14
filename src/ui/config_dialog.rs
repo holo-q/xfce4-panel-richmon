@@ -337,6 +337,11 @@ impl ItemPage {
                     dbus_interface_entry.set_text(interface);
                     dbus_signal_entry.set_text(signal);
                 }
+                DataSource::Post { .. } => {
+                    // Post monitors are configured via JSON - no GUI editor yet
+                    // Default to command view as placeholder
+                    source_combo.set_active_id(Some("command"));
+                }
             }
         } else {
             // Default to command
