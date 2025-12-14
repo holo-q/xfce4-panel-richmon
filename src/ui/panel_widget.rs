@@ -83,9 +83,9 @@ impl PanelWidget {
         let css_provider = gtk::CssProvider::new();
 
         // Assemble widget hierarchy
-        content_box.pack_start(&image, false, false, 0);
+        // NOTE: Don't pack image/progress_bar here - they take space even when hidden.
+        // Pack them dynamically when content arrives.
         content_box.pack_start(&value_label, false, false, 0);
-        content_box.pack_start(&progress_bar, false, false, 0);
 
         main_box.pack_start(&label, false, false, 0);
         main_box.pack_start(&content_box, false, false, 0);
@@ -93,8 +93,12 @@ impl PanelWidget {
         event_box.add(&main_box);
 
         // Hide elements by default until we have content
-        image.set_visible(false);
-        progress_bar.set_visible(false);
+        // NOTE: set_visible(false) alone doesn't work for progress bar - it still takes 4px!
+        // Must use set_no_show_all(true) + hide() to fully remove from layout.
+        image.set_no_show_all(true);
+        image.hide();
+        progress_bar.set_no_show_all(true);
+        progress_bar.hide();
 
         // Shared state for click handlers (interior mutability needed for callbacks)
         let click_cmd = Rc::new(RefCell::new(None));
@@ -215,10 +219,19 @@ impl PanelWidget {
                 if self.image.pixbuf().is_none() {
                     if let Some(ref path) = output.image {
                         self.image.set_from_file(Some(path));
-                        self.image.set_visible(true);
+                        // Pack dynamically - image before label (position 0)
+                        if self.image.parent().is_none() {
+                            self.content_box.pack_start(&self.image, false, false, 0);
+                            self.content_box.reorder_child(&self.image, 0);
+                        }
+                        self.image.show();
                     } else if let Some(ref icon) = output.icon {
                         self.image.set_from_icon_name(Some(icon), gtk::IconSize::Button);
-                        self.image.set_visible(true);
+                        if self.image.parent().is_none() {
+                            self.content_box.pack_start(&self.image, false, false, 0);
+                            self.content_box.reorder_child(&self.image, 0);
+                        }
+                        self.image.show();
                     }
                 }
 
@@ -226,7 +239,11 @@ impl PanelWidget {
                 if !self.progress_bar.is_visible() {
                     if let Some(value) = output.bar {
                         self.progress_bar.set_fraction(value as f64 / 100.0);
-                        self.progress_bar.set_visible(true);
+                        // Pack dynamically - progress bar after label
+                        if self.progress_bar.parent().is_none() {
+                            self.content_box.pack_end(&self.progress_bar, false, false, 0);
+                        }
+                        self.progress_bar.show();
                     }
                 }
 
@@ -307,20 +324,31 @@ impl PanelWidget {
         // Image
         if let Some(ref path) = output.image {
             self.image.set_from_file(Some(path));
-            self.image.set_visible(true);
+            if self.image.parent().is_none() {
+                self.content_box.pack_start(&self.image, false, false, 0);
+                self.content_box.reorder_child(&self.image, 0);
+            }
+            self.image.show();
         } else if let Some(ref icon) = output.icon {
             self.image.set_from_icon_name(Some(icon), gtk::IconSize::Button);
-            self.image.set_visible(true);
+            if self.image.parent().is_none() {
+                self.content_box.pack_start(&self.image, false, false, 0);
+                self.content_box.reorder_child(&self.image, 0);
+            }
+            self.image.show();
         } else {
-            self.image.set_visible(false);
+            self.image.hide();
         }
 
         // Progress bar
         if let Some(value) = output.bar {
             self.progress_bar.set_fraction(value as f64 / 100.0);
-            self.progress_bar.set_visible(true);
+            if self.progress_bar.parent().is_none() {
+                self.content_box.pack_end(&self.progress_bar, false, false, 0);
+            }
+            self.progress_bar.show();
         } else {
-            self.progress_bar.set_visible(false);
+            self.progress_bar.hide();
         }
 
         // Tooltip
