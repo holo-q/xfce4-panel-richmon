@@ -1,0 +1,10 @@
+[Xfce Panel]
+Type=X-XFCE-PanelPlugin
+Encoding=UTF-8
+Name=Rich Monitor
+Comment=Execute commands and display styled output with menus, popovers, and live streaming. Genmon replacement.
+Icon=utilities-system-monitor
+X-XFCE-Module=richmon
+X-XFCE-Internal=FALSE
+X-XFCE-Unique=false
+X-XFCE-API=2.0

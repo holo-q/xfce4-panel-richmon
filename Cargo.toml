@@ -1,0 +1,73 @@
+[package]
+name = "xfce4-panel-richmon"
+version = "0.1.0"
+edition = "2021"
+authors = ["nuck"]
+description = "Rich XFCE4 panel plugin - genmon replacement with context menus, popovers, and live streaming"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/nuck/xfce4-panel-richmon"
+
+[lib]
+name = "richmon"  # Keep lib name for .so compatibility
+# Both types needed: staticlib for GCC final link, cdylib for intermediate
+# Final plugin .so is created by GCC linking C shim + Rust staticlib
+# This ensures xfce_panel_module_construct symbol is properly exported
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+# GTK3 bindings
+gtk = { version = "0.18", features = ["v3_24"] }
+glib = "0.18"
+gdk = "0.18"
+pango = "0.18"
+cairo-rs = "0.18"
+
+# Low-level GTK sys crates for FFI
+gtk-sys = "0.18"
+glib-sys = "0.18"
+gobject-sys = "0.18"
+gdk-sys = "0.18"
+
+# Async runtime for streaming
+tokio = { version = "1", features = ["rt", "sync", "time", "net"] }
+
+# File watching
+notify = "6"
+
+# D-Bus
+zbus = "4"
+
+# XML parsing
+quick-xml = "0.31"
+
+# FFI utilities
+libc = "0.2"
+
+# Error handling
+thiserror = "1"
+anyhow = "1"
+
+# Logging - tracing ecosystem for structured, async-safe logging
+# Sink: journald (view with: journalctl -t richmon)
+# Level: RUST_LOG env var (default: info), e.g. RUST_LOG=richmon=debug
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-journald = "0.3"
+
+# Serialization (JSON config)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Directories
+dirs = "5"
+
+[build-dependencies]
+pkg-config = "0.3"
+cc = "1"
+
+[profile.release]
+# LTO causes xfce_panel_module_construct to be optimized away (it's not called from Rust)
+# Disable LTO entirely for the plugin to work
+lto = false
+# Keep symbols for XFCE plugin loader
+strip = false

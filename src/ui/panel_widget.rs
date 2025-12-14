@@ -1,0 +1,390 @@
+//! Main panel widget
+//!
+//! Renders parsed output as GTK widgets in the panel.
+
+use gtk::prelude::*;
+use pango::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::app::AppState;
+use crate::output::{ParsedOutput, MenuDef, PopoverDef};
+use crate::exec::CommandRunner;
+use crate::ui::{ContextMenu, PopoverController};
+
+/// Main panel widget containing all display elements
+pub struct PanelWidget {
+    /// Outer container (event box for click handling)
+    event_box: gtk::EventBox,
+    /// Main box container
+    main_box: gtk::Box,
+    /// Optional label
+    label: gtk::Label,
+    /// Content box (holds text, image, bar)
+    content_box: gtk::Box,
+    /// Text value label
+    value_label: gtk::Label,
+    /// Image widget
+    image: gtk::Image,
+    /// Progress bar
+    progress_bar: gtk::ProgressBar,
+    /// Current click command (shared with click handler)
+    click_cmd: Rc<RefCell<Option<String>>>,
+    /// Current context menu definition (shared with click handler)
+    menu_def: Rc<RefCell<Option<MenuDef>>>,
+    /// CSS provider for dynamic styles
+    css_provider: gtk::CssProvider,
+    /// Current popover definition (shared for updates)
+    popover_def: Rc<RefCell<Option<PopoverDef>>>,
+    /// Popover controller (created on first popover definition)
+    popover_controller: Rc<RefCell<Option<PopoverController>>>,
+    /// Font attributes from config (must be re-applied after set_markup)
+    font_attrs: Option<pango::AttrList>,
+}
+
+impl PanelWidget {
+    /// Create a new panel widget
+    pub fn new(state: &AppState) -> Self {
+        // Create widgets
+        let event_box = gtk::EventBox::new();
+        event_box.style_context().add_class("richmon_plugin");
+
+        let main_box = gtk::Box::new(state.orientation, 0);
+        main_box.style_context().add_class("richmon_container");
+
+        let label = gtk::Label::new(Some(&state.config.label));
+        label.style_context().add_class("richmon_label");
+        if !state.config.use_label {
+            label.set_visible(false);
+        }
+
+        let content_box = gtk::Box::new(state.orientation, 2);
+        content_box.style_context().add_class("richmon_content");
+
+        let value_label = gtk::Label::new(None);
+        value_label.style_context().add_class("richmon_value");
+        value_label.set_use_markup(true);
+
+        // Font via CSS (pango markup doesn't reliably override in panel context)
+        // CSS font-family on widget class is the reliable approach (learned from richspace)
+        let font_attrs = None; // Kept for struct compatibility, CSS handles font now
+
+        let image = gtk::Image::new();
+        image.style_context().add_class("richmon_image");
+
+        let progress_bar = gtk::ProgressBar::new();
+        progress_bar.style_context().add_class("richmon_progressbar");
+        progress_bar.set_orientation(match state.orientation {
+            gtk::Orientation::Horizontal => gtk::Orientation::Vertical,
+            _ => gtk::Orientation::Horizontal,
+        });
+
+        // CSS provider for dynamic styles
+        let css_provider = gtk::CssProvider::new();
+
+        // Assemble widget hierarchy
+        content_box.pack_start(&image, false, false, 0);
+        content_box.pack_start(&value_label, false, false, 0);
+        content_box.pack_start(&progress_bar, false, false, 0);
+
+        main_box.pack_start(&label, false, false, 0);
+        main_box.pack_start(&content_box, false, false, 0);
+
+        event_box.add(&main_box);
+
+        // Hide elements by default until we have content
+        image.set_visible(false);
+        progress_bar.set_visible(false);
+
+        // Shared state for click handlers (interior mutability needed for callbacks)
+        let click_cmd = Rc::new(RefCell::new(None));
+        let menu_def = Rc::new(RefCell::new(None));
+        let popover_def = Rc::new(RefCell::new(None));
+        let popover_controller = Rc::new(RefCell::new(None));
+
+        let widget = PanelWidget {
+            event_box: event_box.clone(),
+            main_box,
+            label,
+            content_box,
+            value_label,
+            image,
+            progress_bar,
+            click_cmd: click_cmd.clone(),
+            menu_def: menu_def.clone(),
+            css_provider,
+            popover_def,
+            popover_controller,
+            font_attrs,
+        };
+
+        // Connect click handler with shared state
+        widget.setup_click_handler(click_cmd, menu_def);
+
+        // Apply font CSS from config (more reliable than pango markup in panel)
+        widget.apply_font_css(state);
+
+        widget
+    }
+
+    /// Generate and apply CSS for font configuration
+    ///
+    /// GTK CSS font-family on widget class reliably overrides fonts in panel context,
+    /// whereas pango markup `<span font='...'>` does not. Learned from richspace.
+    ///
+    /// HACK: Hardcoded size calculation to fit panel. The proper solution would be
+    /// CSS cascade that respects panel constraints, but GTK/XFCE panel doesn't
+    /// expose this cleanly. min-height:0 alone doesn't work - font must be explicitly
+    /// sized to fit. Formula: (panel_px - 4) * 0.75 → pt
+    pub fn apply_font_css(&self, state: &AppState) {
+        // HACK: Hardcoded size calc - see doc comment above
+        let max_pt = ((state.size - 4) as f64 * 0.75).max(6.0);
+
+        let mut css = String::from(".richmon_value {\n");
+
+        // Apply font from config, capping size to fit panel
+        if let Some(ref font) = state.config.font {
+            let font_desc = pango::FontDescription::from_string(font);
+            if let Some(fam) = font_desc.family() {
+                css.push_str(&format!("    font-family: \"{}\";\n", fam));
+            }
+            let size = font_desc.size();
+            let size_pt = if size > 0 {
+                (size as f64 / pango::SCALE as f64).min(max_pt)
+            } else {
+                max_pt
+            };
+            css.push_str(&format!("    font-size: {:.1}pt;\n", size_pt));
+        } else {
+            css.push_str(&format!("    font-size: {:.1}pt;\n", max_pt));
+        }
+
+        // Reset GTK label defaults
+        css.push_str("    min-height: 0;\n");
+        css.push_str("    min-width: 0;\n");
+        css.push_str("    margin: 0;\n");
+        css.push_str("    padding: 0;\n");
+        css.push_str("}\n");
+
+        tracing::debug!("Applying font CSS: {}", css.replace('\n', " "));
+        self.apply_css(&css);
+    }
+
+    /// Get the container widget to add to the panel
+    pub fn container(&self) -> &gtk::EventBox {
+        &self.event_box
+    }
+
+    /// Set orientation
+    pub fn set_orientation(&self, orientation: gtk::Orientation) {
+        self.main_box.set_orientation(orientation);
+        self.content_box.set_orientation(orientation);
+
+        // Progress bar is perpendicular to panel orientation
+        self.progress_bar.set_orientation(match orientation {
+            gtk::Orientation::Horizontal => gtk::Orientation::Vertical,
+            _ => gtk::Orientation::Horizontal,
+        });
+    }
+
+    /// Render all items from state
+    pub fn render_all(&mut self, state: &AppState) {
+        // Combine all item outputs into display
+        let mut combined_text = String::new();
+        let mut combined_tooltip = String::new();
+
+        for item in &state.config.items {
+            if let Some(output) = state.item_outputs.get(&item.id) {
+                // Append text from each item
+                if let Some(ref text) = output.text {
+                    if !combined_text.is_empty() {
+                        combined_text.push_str(" ");
+                    }
+                    combined_text.push_str(text);
+                }
+
+                // Append tooltips
+                if let Some(ref tooltip) = output.tooltip {
+                    if !combined_tooltip.is_empty() {
+                        combined_tooltip.push_str("\n────────────\n");
+                    }
+                    combined_tooltip.push_str(tooltip);
+                }
+
+                // Use first image/icon found
+                if self.image.pixbuf().is_none() {
+                    if let Some(ref path) = output.image {
+                        self.image.set_from_file(Some(path));
+                        self.image.set_visible(true);
+                    } else if let Some(ref icon) = output.icon {
+                        self.image.set_from_icon_name(Some(icon), gtk::IconSize::Button);
+                        self.image.set_visible(true);
+                    }
+                }
+
+                // Use first bar found
+                if !self.progress_bar.is_visible() {
+                    if let Some(value) = output.bar {
+                        self.progress_bar.set_fraction(value as f64 / 100.0);
+                        self.progress_bar.set_visible(true);
+                    }
+                }
+
+                // Use first click command found
+                if self.click_cmd.borrow().is_none() {
+                    *self.click_cmd.borrow_mut() = output.txtclick_cmd.clone()
+                        .or_else(|| output.click_cmd.clone())
+                        .or_else(|| output.iconclick_cmd.clone());
+                }
+
+                // Use first menu definition found
+                if self.menu_def.borrow().is_none() {
+                    *self.menu_def.borrow_mut() = output.menu.clone();
+                }
+
+                // Use first popover definition found
+                if self.popover_def.borrow().is_none() {
+                    if let Some(ref popover) = output.popover {
+                        *self.popover_def.borrow_mut() = Some(popover.clone());
+
+                        // Create popover controller if this is the first popover
+                        if self.popover_controller.borrow().is_none() {
+                            let controller = PopoverController::new(&self.event_box, popover);
+                            controller.connect_hover(&self.event_box, popover.delay_ms);
+                            *self.popover_controller.borrow_mut() = Some(controller);
+                        } else {
+                            // Update existing popover
+                            if let Some(ref controller) = *self.popover_controller.borrow() {
+                                controller.update(popover);
+                            }
+                        }
+                    }
+                }
+
+                // Apply CSS from any item
+                if let Some(ref css) = output.css {
+                    self.apply_css(css);
+                }
+            }
+        }
+
+        // Display combined text (font handled by CSS in apply_font_css)
+        if !combined_text.is_empty() {
+            tracing::debug!("Setting markup: {}", combined_text);
+            self.value_label.set_markup(&combined_text);
+            self.value_label.set_visible(true);
+        } else {
+            tracing::debug!("No text to display");
+            self.value_label.set_visible(false);
+        }
+
+        // Display combined tooltip or default
+        if !combined_tooltip.is_empty() {
+            self.event_box.set_tooltip_markup(Some(&combined_tooltip));
+        } else if state.config.use_label {
+            self.event_box.set_tooltip_text(Some(&state.config.label));
+        }
+
+        // Update cursor based on clickability or menu availability
+        let has_interaction = self.click_cmd.borrow().is_some() || self.menu_def.borrow().is_some();
+        if has_interaction {
+            if let Some(window) = self.event_box.window() {
+                window.set_cursor(gdk::Cursor::from_name(&window.display(), "pointer").as_ref());
+            }
+        }
+    }
+
+    /// Render single parsed output (legacy compatibility)
+    pub fn render(&mut self, output: &ParsedOutput, _state: &AppState) {
+        // Text (font handled by CSS in apply_font_css)
+        if let Some(ref text) = output.text {
+            self.value_label.set_markup(text);
+            self.value_label.set_visible(true);
+        } else {
+            self.value_label.set_visible(false);
+        }
+
+        // Image
+        if let Some(ref path) = output.image {
+            self.image.set_from_file(Some(path));
+            self.image.set_visible(true);
+        } else if let Some(ref icon) = output.icon {
+            self.image.set_from_icon_name(Some(icon), gtk::IconSize::Button);
+            self.image.set_visible(true);
+        } else {
+            self.image.set_visible(false);
+        }
+
+        // Progress bar
+        if let Some(value) = output.bar {
+            self.progress_bar.set_fraction(value as f64 / 100.0);
+            self.progress_bar.set_visible(true);
+        } else {
+            self.progress_bar.set_visible(false);
+        }
+
+        // Tooltip
+        if let Some(ref tooltip) = output.tooltip {
+            self.event_box.set_tooltip_markup(Some(tooltip));
+        }
+
+        // Click command
+        *self.click_cmd.borrow_mut() = output.txtclick_cmd.clone()
+            .or_else(|| output.click_cmd.clone())
+            .or_else(|| output.iconclick_cmd.clone());
+
+        // Context menu
+        *self.menu_def.borrow_mut() = output.menu.clone();
+
+        // CSS
+        if let Some(ref css) = output.css {
+            self.apply_css(css);
+        }
+    }
+
+    /// Apply CSS styles
+    fn apply_css(&self, css: &str) {
+        if let Err(e) = self.css_provider.load_from_data(css.as_bytes()) {
+            eprintln!("richmon: CSS error: {}", e);
+            return;
+        }
+
+        gtk::StyleContext::add_provider_for_screen(
+            &gdk::Screen::default().unwrap(),
+            &self.css_provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+
+    /// Set up click event handler
+    ///
+    /// Handles both left-click (command execution) and right-click (context menu).
+    /// Uses Rc<RefCell<>> for interior mutability since GTK callbacks can't capture mut refs.
+    fn setup_click_handler(
+        &self,
+        click_cmd: Rc<RefCell<Option<String>>>,
+        menu_def: Rc<RefCell<Option<MenuDef>>>,
+    ) {
+        let widget_clone = self.event_box.clone();
+
+        self.event_box.connect_button_press_event(move |widget, event| {
+            match event.button() {
+                1 => {
+                    // Left click - execute txtclick/click/iconclick command
+                    if let Some(ref cmd) = *click_cmd.borrow() {
+                        CommandRunner::spawn_click(cmd);
+                    }
+                }
+                3 => {
+                    // Right click - show context menu if defined
+                    if let Some(ref menu) = *menu_def.borrow() {
+                        let gtk_menu = ContextMenu::build(menu, widget.upcast_ref());
+                        ContextMenu::popup(&gtk_menu, event);
+                    }
+                }
+                _ => {}
+            }
+            glib::Propagation::Proceed
+        });
+    }
+}

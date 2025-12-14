@@ -1,0 +1,35 @@
+{
+  "items": [
+    {
+      "id": "btc-price",
+      "source": {
+        "type": "file",
+        "path": "/tmp/richmon-btc",
+        "debounce_ms": 100
+      },
+      "format": null
+    },
+    {
+      "id": "notification-status",
+      "source": {
+        "type": "file",
+        "path": "/tmp/richmon-notifications",
+        "debounce_ms": 50
+      },
+      "format": null
+    },
+    {
+      "id": "build-status",
+      "source": {
+        "type": "file",
+        "path": "/tmp/richmon-build",
+        "debounce_ms": 200
+      },
+      "format": null
+    }
+  ],
+  "use_label": false,
+  "label": "",
+  "font": null,
+  "single_row": true
+}
