@@ -497,10 +497,10 @@ impl App {
             }
         }
 
-        // Set up Post monitor FIFOs and initialize states
+        // Set up Post monitor Unix sockets and initialize states
         for item in &items {
             if let DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms } = &item.source {
-                let fifo_path = format!("/tmp/richmon-post-{}", channel);
+                let socket_path = format!("/tmp/richmon-post-{}.sock", channel);
 
                 // Initialize PostState
                 let post_state = PostState {
@@ -532,68 +532,61 @@ impl App {
                     app.borrow().state.borrow_mut().item_outputs.insert(item.id.clone(), output);
                 }
 
-                // Create FIFO if it doesn't exist
-                let fifo_path_buf = std::path::PathBuf::from(&fifo_path);
-                if !fifo_path_buf.exists() {
-                    if let Err(e) = nix::unistd::mkfifo(&fifo_path_buf, nix::sys::stat::Mode::from_bits_truncate(0o644)) {
-                        // EEXIST is fine - FIFO already exists
-                        if e != nix::errno::Errno::EEXIST {
-                            tracing::error!("Failed to create FIFO {}: {}", fifo_path, e);
-                            continue;
-                        }
-                    }
-                }
+                // Remove stale socket file if it exists
+                let _ = std::fs::remove_file(&socket_path);
 
-                // Spawn reader thread for the FIFO
+                // Bind Unix datagram socket
+                let socket = match std::os::unix::net::UnixDatagram::bind(&socket_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::error!("Failed to bind socket {}: {}", socket_path, e);
+                        continue;
+                    }
+                };
+
+                // Spawn reader thread for the socket
                 let tx = app.borrow().tx.clone();
                 let item_id = item.id.clone();
-                let fifo_path_clone = fifo_path.clone();
+                let socket_path_clone = socket_path.clone();
 
                 std::thread::spawn(move || {
-                    use std::io::{BufRead, BufReader};
+                    let mut buf = [0u8; 64];
 
                     loop {
-                        // Open FIFO (blocks until writer connects)
-                        let file = match std::fs::File::open(&fifo_path_clone) {
-                            Ok(f) => f,
-                            Err(e) => {
-                                tracing::error!("Failed to open FIFO {}: {}", fifo_path_clone, e);
-                                std::thread::sleep(std::time::Duration::from_secs(1));
-                                continue;
+                        match socket.recv(&mut buf) {
+                            Ok(len) => {
+                                let data = match std::str::from_utf8(&buf[..len]) {
+                                    Ok(s) => s.trim(),
+                                    Err(_) => continue,
+                                };
+
+                                // Parse color if provided, or None for default
+                                let color = if data.is_empty() || !data.starts_with('#') {
+                                    None
+                                } else {
+                                    Some(data.to_string())
+                                };
+
+                                tracing::debug!("Post signal: {:?}", color);
+
+                                if tx.send(AppEvent::PostSignal {
+                                    item_id: item_id.clone(),
+                                    color,
+                                }).is_err() {
+                                    // Channel closed, exit thread
+                                    return;
+                                }
                             }
-                        };
-
-                        let reader = BufReader::new(file);
-                        for line in reader.lines() {
-                            match line {
-                                Ok(data) => {
-                                    let data = data.trim();
-                                    // Parse color if provided, or None for default
-                                    let color = if data.is_empty() || !data.starts_with('#') {
-                                        None
-                                    } else {
-                                        Some(data.to_string())
-                                    };
-
-                                    if tx.send(AppEvent::PostSignal {
-                                        item_id: item_id.clone(),
-                                        color,
-                                    }).is_err() {
-                                        // Channel closed, exit thread
-                                        return;
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Error reading from FIFO {}: {}", fifo_path_clone, e);
-                                    break;
-                                }
+                            Err(e) => {
+                                tracing::warn!("Error reading from socket {}: {}", socket_path_clone, e);
+                                // Socket error - sleep briefly and continue
+                                std::thread::sleep(std::time::Duration::from_millis(100));
                             }
                         }
-                        // File closed (writer disconnected), loop to reopen
                     }
                 });
 
-                tracing::info!("Post monitor '{}' listening on {}", item.id, fifo_path);
+                tracing::info!("Post monitor '{}' listening on {}", item.id, socket_path);
             }
         }
     }
