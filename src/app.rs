@@ -656,6 +656,8 @@ impl App {
                                     Some(data.to_string())
                                 };
 
+                                tracing::info!("Blink signal received: {}", item_id);
+
                                 if tx.send(AppEvent::PostSignal {
                                     item_id: item_id.clone(),
                                     color,
@@ -819,6 +821,7 @@ impl App {
     /// - BLINK_ON --[signal]--> BLINK_OFF_BUFFER (double-tap juice)
     /// - BLINK_OFF_BUFFER stays in buffer, pending_color updated
     fn handle_post_signal(&mut self, item_id: &str, color: Option<String>) {
+        tracing::debug!("Post signal: {} color={:?}", item_id, color);
         let mut state = self.state.borrow_mut();
         let Some(post_state) = state.post_states.get_mut(item_id) else {
             tracing::warn!("Post signal for unknown item: {}", item_id);
@@ -827,6 +830,7 @@ impl App {
 
         // Determine color to use (fall back to resolved default_color)
         let blink_color = color.unwrap_or_else(|| post_state.default_color.clone());
+        tracing::debug!("Post blink: {} -> {} (state: {:?})", item_id, blink_color, post_state.blink_state);
 
         // Cancel any existing timer
         if let Some(timer_id) = post_state.timer_id.take() {
@@ -919,6 +923,7 @@ impl App {
     fn update_post_output(&self, item_id: &str) {
         let mut state = self.state.borrow_mut();
         let Some(post_state) = state.post_states.get(item_id) else {
+            tracing::warn!("update_post_output: unknown item {}", item_id);
             return;
         };
 
@@ -934,6 +939,8 @@ impl App {
             color,
             post_state.label
         );
+
+        tracing::debug!("update_post_output [{}]: color={} active={} text={}", item_id, color, is_active, text);
 
         let output = ParsedOutput {
             text: Some(text),
