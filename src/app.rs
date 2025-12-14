@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::xfce::XfcePanelPlugin;
-use crate::config::{Config, DataSource};
+use crate::config::{Config, DataSource, InstanceConfig, MonitorsToml};
 use crate::ui::PanelWidget;
 use crate::exec::{CommandRunner, DbusEvent, DbusManager, DbusSpec, FileChangeEvent, FileWatcherManager, StreamEvent, StreamManager};
 use crate::output::{Parser, ParsedOutput};
@@ -63,6 +63,10 @@ pub enum AppEvent {
     PostSignal { item_id: String, color: Option<String> },
     /// Post blink timer expired
     PostBlinkTimeout { item_id: String },
+    /// monitors.toml changed (ground truth live reload)
+    MonitorsTomlChanged,
+    /// Initial render after startup
+    InitialRender,
     /// Manual refresh requested (via remote-event)
     Refresh,
     /// Panel orientation changed
@@ -79,8 +83,14 @@ pub enum AppEvent {
 
 /// Application state
 pub struct AppState {
+    /// Runtime config (built from MonitorsToml + InstanceConfig)
     pub config: Config,
+    /// Path to instance config JSON
     pub config_path: Option<std::path::PathBuf>,
+    /// Instance-specific config (which monitors to display)
+    pub instance_config: InstanceConfig,
+    /// Path to monitors.toml (Spaceship ground truth)
+    pub monitors_toml_path: std::path::PathBuf,
     pub orientation: gtk::Orientation,
     pub size: i32,
     /// Parsed output per item (keyed by item id)
@@ -104,22 +114,53 @@ pub struct App {
     stream_manager: Option<Rc<StreamManager>>,
     /// D-Bus manager (optional - only created if there are Dbus sources)
     dbus_manager: Option<Rc<DbusManager>>,
+    /// Watcher for monitors.toml (ground truth live reload)
+    #[allow(dead_code)]
+    monitors_toml_watcher: Option<notify::RecommendedWatcher>,
 }
 
 impl App {
     /// Start the application
     pub fn start(plugin: XfcePanelPlugin) {
-        // Load config
+        // Load monitors.toml (Spaceship ground truth)
+        let monitors_toml_path = MonitorsToml::default_path();
+        let monitors_toml = MonitorsToml::load()
+            .unwrap_or_else(|e| {
+                tracing::warn!("Failed to load monitors.toml: {} - using empty config", e);
+                MonitorsToml {
+                    meta: crate::config::MonitorsMeta {
+                        plugin_id: None,
+                        font: None,
+                        single_row: true,
+                    },
+                    post: HashMap::new(),
+                    command: HashMap::new(),
+                    file: HashMap::new(),
+                }
+            });
+
+        // Load instance config (which monitors this instance displays)
         let config_path = plugin.config_path();
-        let config = config_path
+        let instance_config = config_path
             .as_ref()
-            .and_then(|p| Config::load(p).ok())
+            .and_then(|p| InstanceConfig::load(p).ok())
             .unwrap_or_default();
+
+        // Build runtime config from ground truth + instance config
+        let config = Config::build(&monitors_toml, &instance_config);
+
+        tracing::info!(
+            "Richmon started: {} monitors from {:?}",
+            config.items.len(),
+            monitors_toml_path
+        );
 
         // Create state
         let state = Rc::new(RefCell::new(AppState {
             config,
             config_path,
+            instance_config,
+            monitors_toml_path: monitors_toml_path.clone(),
             orientation: plugin.orientation(),
             size: plugin.size(),
             item_outputs: HashMap::new(),
@@ -139,6 +180,42 @@ impl App {
         plugin.menu_show_configure();
         plugin.menu_show_about();
 
+        // Set up monitors.toml file watcher for live reload
+        let monitors_toml_watcher = {
+            use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
+
+            let tx_clone = tx.clone();
+            let path = monitors_toml_path.clone();
+
+            match RecommendedWatcher::new(
+                move |res: notify::Result<notify::Event>| {
+                    if let Ok(event) = res {
+                        // Only trigger on modify/create events
+                        if matches!(event.kind, notify::EventKind::Modify(_) | notify::EventKind::Create(_)) {
+                            if event.paths.iter().any(|p| p.ends_with("monitors.toml")) {
+                                tx_clone.send(AppEvent::MonitorsTomlChanged).ok();
+                            }
+                        }
+                    }
+                },
+                Config::default(),
+            ) {
+                Ok(mut watcher) => {
+                    if let Err(e) = watcher.watch(&path, RecursiveMode::NonRecursive) {
+                        tracing::warn!("Failed to watch monitors.toml: {}", e);
+                        None
+                    } else {
+                        tracing::info!("Watching monitors.toml for live reload: {:?}", path);
+                        Some(watcher)
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to create monitors.toml watcher: {}", e);
+                    None
+                }
+            }
+        };
+
         // Create app
         let app = Rc::new(RefCell::new(App {
             plugin,
@@ -149,6 +226,7 @@ impl App {
             file_watcher: None, // Will be created in start_timers if needed
             stream_manager: None, // Will be created in start_timers if needed
             dbus_manager: None, // Will be created in start_timers if needed
+            monitors_toml_watcher,
         }));
 
         // Connect panel signals
@@ -205,6 +283,10 @@ impl App {
 
         // Start timers for all items
         App::start_timers(&app);
+
+        // Initial render after start_timers has populated item_outputs
+        // (post monitors now have their idle state in item_outputs)
+        app.borrow().tx.send(AppEvent::InitialRender).ok();
 
         // Show everything
         app.borrow().plugin.container.show_all();
@@ -263,6 +345,13 @@ impl App {
             }
             AppEvent::PostBlinkTimeout { item_id } => {
                 self.handle_post_timeout(&item_id);
+            }
+            AppEvent::MonitorsTomlChanged => {
+                self.handle_monitors_toml_changed();
+            }
+            AppEvent::InitialRender => {
+                // Render initial state (post monitors are already in item_outputs from start_timers)
+                self.widget.render_all(&self.state.borrow());
             }
             AppEvent::OrientationChanged(orientation) => {
                 self.state.borrow_mut().orientation = orientation;
@@ -567,8 +656,6 @@ impl App {
                                     Some(data.to_string())
                                 };
 
-                                tracing::debug!("Post signal: {:?}", color);
-
                                 if tx.send(AppEvent::PostSignal {
                                     item_id: item_id.clone(),
                                     color,
@@ -599,6 +686,9 @@ impl App {
     }
 
     /// Show configuration dialog
+    ///
+    /// Dialog allows selecting which monitors from monitors.toml to display.
+    /// Instance config stores only monitor IDs, not the definitions.
     fn show_config_dialog(&mut self) {
         use crate::ui::{ConfigDialog, DialogResult};
 
@@ -615,26 +705,43 @@ impl App {
             }
         };
 
-        // Show the config dialog
-        let result = ConfigDialog::run(&parent_window, &self.state.borrow().config);
+        // Load fresh monitors.toml to show available monitors
+        let monitors_toml = match MonitorsToml::load() {
+            Ok(toml) => toml,
+            Err(e) => {
+                eprintln!("richmon: failed to load monitors.toml: {}", e);
+                return;
+            }
+        };
+
+        // Show the config dialog with available monitors and current selection
+        let instance_config = self.state.borrow().instance_config.clone();
+        let result = ConfigDialog::run(&parent_window, &monitors_toml, &instance_config);
 
         match result {
-            DialogResult::Save(new_config) => {
-                // Save the new configuration
-                self.state.borrow_mut().config = new_config.clone();
+            DialogResult::Save(new_instance_config) => {
+                // Rebuild runtime config from monitors.toml + new instance config
+                let new_config = Config::build(&monitors_toml, &new_instance_config);
 
-                // Persist to disk
+                // Update state
+                {
+                    let mut state = self.state.borrow_mut();
+                    state.config = new_config;
+                    state.instance_config = new_instance_config.clone();
+                    // Clear old outputs
+                    state.item_outputs.clear();
+                    state.item_errors.clear();
+                }
+
+                // Persist instance config to disk
                 if let Some(ref path) = self.state.borrow().config_path {
-                    if let Err(e) = new_config.save(path) {
-                        eprintln!("richmon: failed to save config: {}", e);
+                    if let Err(e) = new_instance_config.save(path) {
+                        eprintln!("richmon: failed to save instance config: {}", e);
                     }
                 }
 
                 // Restart timers with new configuration
                 self.stop_timer();
-                // Clear old outputs
-                self.state.borrow_mut().item_outputs.clear();
-                self.state.borrow_mut().item_errors.clear();
 
                 // Rebuild UI with new config
                 self.widget.render_all(&self.state.borrow());
@@ -650,14 +757,59 @@ impl App {
         }
     }
 
-    /// Save configuration
+    /// Save configuration (instance config only - ground truth is external)
     fn save_config(&self) {
         let state = self.state.borrow();
         if let Some(ref path) = state.config_path {
-            if let Err(e) = state.config.save(path) {
-                eprintln!("richmon: failed to save config: {}", e);
+            if let Err(e) = state.instance_config.save(path) {
+                eprintln!("richmon: failed to save instance config: {}", e);
             }
         }
+    }
+
+    /// Handle monitors.toml change (ground truth live reload)
+    ///
+    /// Reloads monitors.toml and rebuilds the runtime config, preserving the
+    /// instance config (which monitors are displayed). This enables live editing
+    /// of monitor definitions without restarting the panel.
+    fn handle_monitors_toml_changed(&mut self) {
+        tracing::info!("monitors.toml changed - reloading");
+
+        // Reload monitors.toml
+        let monitors_toml = match MonitorsToml::load() {
+            Ok(toml) => toml,
+            Err(e) => {
+                tracing::error!("Failed to reload monitors.toml: {}", e);
+                return;
+            }
+        };
+
+        // Rebuild runtime config from fresh toml + existing instance config
+        let instance_config = self.state.borrow().instance_config.clone();
+        let new_config = Config::build(&monitors_toml, &instance_config);
+
+        tracing::info!(
+            "Reloaded {} monitors from monitors.toml",
+            new_config.items.len()
+        );
+
+        // Update state with new config
+        {
+            let mut state = self.state.borrow_mut();
+            state.config = new_config;
+            // Clear outputs - they'll be refreshed
+            state.item_outputs.clear();
+            state.item_errors.clear();
+            // Note: post_states are preserved - they'll be reinitialized by start_timers
+        }
+
+        // Re-render with new config
+        self.widget.render_all(&self.state.borrow());
+
+        // Note: Full restart of monitors would require stopping existing timers/watchers
+        // and calling start_timers again. For now we just update visual config.
+        // A panel restart will pick up new monitor definitions.
+        tracing::info!("monitors.toml reload complete - restart panel for new monitors");
     }
 
     /// Handle post signal - implements blink state machine
@@ -673,7 +825,7 @@ impl App {
             return;
         };
 
-        // Determine color to use
+        // Determine color to use (fall back to resolved default_color)
         let blink_color = color.unwrap_or_else(|| post_state.default_color.clone());
 
         // Cancel any existing timer

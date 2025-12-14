@@ -170,7 +170,7 @@ impl PanelWidget {
         css.push_str("    padding: 0;\n");
         css.push_str("}\n");
 
-        tracing::debug!("Applying font CSS: {}", css.replace('\n', " "));
+        tracing::info!("Applying font CSS: {}", css.replace('\n', " "));
         self.apply_css(&css);
     }
 

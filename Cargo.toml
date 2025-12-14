@@ -54,9 +54,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-journald = "0.3"
 
-# Serialization (JSON config)
+# Serialization (JSON config for legacy, TOML for ground truth)
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 
 # Directories
 dirs = "5"
