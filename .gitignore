@@ -1,2 +1,26 @@
+# Rust build artifacts
 /target/
 Cargo.lock
+
+# Build outputs (plugin shared objects and archives)
+*.so
+*.a
+*.o
+
+# Local tmp directory (per spaceship standard: never use system /tmp)
+/tmp/
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Test artifacts
+*.log
+
+# Local development
+.env
+.env.local
