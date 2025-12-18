@@ -126,6 +126,8 @@ pub struct SubIndicator {
     pub fade_in_ms: Option<u32>,
     pub fade_out_ms: Option<u32>,
     pub blink_on_ms: Option<u32>,
+    /// XFCE workspace number for grouping indicators with visual spacing
+    pub workspace: Option<i32>,
     /// Active timer for this indicator
     pub timer_id: Option<glib::SourceId>,
 }
@@ -144,6 +146,8 @@ pub struct ManifestEntry {
     pub fade_in_ms: Option<u32>,
     pub fade_out_ms: Option<u32>,
     pub blink_on_ms: Option<u32>,
+    /// XFCE workspace number for grouping indicators with visual spacing
+    pub workspace: Option<i32>,
 }
 
 impl Manifest {
@@ -167,8 +171,9 @@ impl Manifest {
                     fade_in_ms: None,
                     fade_out_ms: None,
                     blink_on_ms: None,
+                    workspace: None,
                 },
-                // Full: {"id": {"color": "#ff6600", "fade_out": 400}}
+                // Full: {"id": {"color": "#ff6600", "fade_out": 400, "workspace": 10}}
                 serde_json::Value::Object(obj) => ManifestEntry {
                     color: obj.get("color")
                         .and_then(|v| v.as_str())
@@ -177,6 +182,7 @@ impl Manifest {
                     fade_in_ms: obj.get("fade_in").and_then(|v| v.as_u64()).map(|v| v as u32),
                     fade_out_ms: obj.get("fade_out").and_then(|v| v.as_u64()).map(|v| v as u32),
                     blink_on_ms: obj.get("blink_on").and_then(|v| v.as_u64()).map(|v| v as u32),
+                    workspace: obj.get("workspace").and_then(|v| v.as_i64()).map(|v| v as i32),
                 },
                 _ => continue,
             };
@@ -1196,14 +1202,12 @@ impl App {
         // Update or create indicators from manifest
         for (sub_id, entry) in manifest.indicators {
             if let Some(sub) = post_state.sub_indicators.get_mut(&sub_id) {
-                // Update existing - trigger blink if color changed
-                if sub.color != entry.color {
-                    sub.color = entry.color.clone();
-                    // Start blink animation for this indicator
-                    self.start_sub_indicator_blink(item_id, &sub_id, &entry, post_state);
-                }
+                // Update existing - color from manifest is authoritative
+                sub.color = entry.color.clone();
+                // Always update workspace (session may have moved)
+                sub.workspace = entry.workspace;
             } else {
-                // New indicator - add with blink
+                // New indicator
                 let sub = SubIndicator {
                     id: sub_id.clone(),
                     blink_state: PostBlinkState::Idle,
@@ -1211,10 +1215,10 @@ impl App {
                     fade_in_ms: entry.fade_in_ms,
                     fade_out_ms: entry.fade_out_ms,
                     blink_on_ms: entry.blink_on_ms,
+                    workspace: entry.workspace,
                     timer_id: None,
                 };
                 post_state.sub_indicators.insert(sub_id.clone(), sub);
-                self.start_sub_indicator_blink(item_id, &sub_id, &entry, post_state);
             }
         }
 
@@ -1222,13 +1226,6 @@ impl App {
         drop(state);
         self.update_post_output(item_id);
         self.widget.render_all(&self.state.borrow());
-    }
-
-    /// Start blink animation for a sub-indicator
-    fn start_sub_indicator_blink(&self, _item_id: &str, _sub_id: &str, _entry: &ManifestEntry, _post_state: &mut PostState) {
-        // TODO: Implement per-indicator blink state machine
-        // For now, sub-indicators just display their current color from manifest
-        // Full blink/fade support can be added later
     }
 
     /// Handle legacy single-color signal
@@ -1504,23 +1501,44 @@ impl App {
 
         // Multi-indicator mode: render each sub-indicator with its color
         // Provider sends full state snapshot via manifest, we display it as-is
+        // Indicators are grouped by workspace with visual spacing between groups
         if !post_state.sub_indicators.is_empty() {
             let mut spans = Vec::new();
 
-            // Sort by ID for stable ordering (session IDs are typically timestamps or UUIDs)
-            let mut sorted_ids: Vec<_> = post_state.sub_indicators.keys().collect();
-            sorted_ids.sort();
+            // Collect indicators with workspace info for sorting
+            let mut indicators: Vec<_> = post_state.sub_indicators.values().collect();
 
-            for sub_id in sorted_ids {
-                if let Some(sub) = post_state.sub_indicators.get(sub_id) {
-                    // Each indicator shows the base label with its current color
-                    // Color comes from manifest - provider controls what's active
-                    spans.push(format!(
-                        "<span foreground=\"{}\">{}</span>",
-                        sub.color,
-                        post_state.label
-                    ));
+            // Sort by workspace first (None workspaces at end), then by ID
+            indicators.sort_by(|a, b| {
+                match (a.workspace, b.workspace) {
+                    (Some(wa), Some(wb)) => wa.cmp(&wb).then_with(|| a.id.cmp(&b.id)),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.id.cmp(&b.id),
                 }
+            });
+
+            // Track previous workspace to insert spacing between groups
+            let mut prev_workspace: Option<i32> = None;
+
+            for sub in indicators {
+                // Add spacing between workspace groups (thin space U+2009)
+                if let Some(prev) = prev_workspace {
+                    if sub.workspace.map(|w| w != prev).unwrap_or(true) {
+                        // Workspace changed - insert visual separator
+                        // Using hair space (U+200A) for subtle separation
+                        spans.push(" ".to_string());
+                    }
+                }
+                prev_workspace = sub.workspace.or(prev_workspace);
+
+                // Each indicator shows the base label with its current color
+                // Color comes from manifest - provider controls what's active
+                spans.push(format!(
+                    "<span foreground=\"{}\">{}</span>",
+                    sub.color,
+                    post_state.label
+                ));
             }
 
             let text = spans.join("");
