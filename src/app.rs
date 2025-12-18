@@ -46,6 +46,7 @@ pub enum PostBlinkState {
 }
 
 /// Parse a hex color string to RGB components
+#[tracing::instrument]
 fn parse_hex_color(hex: &str) -> Option<(u8, u8, u8)> {
     let hex = hex.trim_start_matches('#');
     if hex.len() != 6 {
@@ -58,6 +59,7 @@ fn parse_hex_color(hex: &str) -> Option<(u8, u8, u8)> {
 }
 
 /// Interpolate between two colors (linear RGB lerp)
+#[tracing::instrument]
 fn lerp_color(from: &str, to: &str, t: f32) -> String {
     let t = t.clamp(0.0, 1.0);
 
@@ -83,6 +85,7 @@ pub struct SignalOverrides {
 impl SignalOverrides {
     /// Parse signal payload into color and overrides
     /// Format: "#ff6600" or "#ff6600;fade_in=50;fade_out=400;blink_on=200"
+    #[tracing::instrument]
     pub fn parse(data: &str) -> (Option<String>, SignalOverrides) {
         let parts: Vec<&str> = data.split(';').collect();
         let mut overrides = SignalOverrides::default();
@@ -112,10 +115,112 @@ impl SignalOverrides {
     }
 }
 
+/// Per-indicator state within a post monitor (for multi-indicator manifests)
+/// Each indicator has independent blink state and timing
+#[derive(Debug)]
+pub struct SubIndicator {
+    pub id: String,
+    pub blink_state: PostBlinkState,
+    pub color: String,
+    /// Per-indicator fade overrides (None = use parent defaults)
+    pub fade_in_ms: Option<u32>,
+    pub fade_out_ms: Option<u32>,
+    pub blink_on_ms: Option<u32>,
+    /// Active timer for this indicator
+    pub timer_id: Option<glib::SourceId>,
+}
+
+/// Manifest payload - full state snapshot from provider
+/// Format: {"session-id": "#color", "other-id": {"color": "#fff", "fade_out": 400}}
+#[derive(Debug, Clone, Default)]
+pub struct Manifest {
+    pub indicators: std::collections::HashMap<String, ManifestEntry>,
+}
+
+/// Single entry in a manifest - either simple color or full config
+#[derive(Debug, Clone)]
+pub struct ManifestEntry {
+    pub color: String,
+    pub fade_in_ms: Option<u32>,
+    pub fade_out_ms: Option<u32>,
+    pub blink_on_ms: Option<u32>,
+}
+
+impl Manifest {
+    /// Parse JSON manifest payload
+    /// Supports: {"id": "#color"} or {"id": {"color": "#fff", "fade_out": 400}}
+    pub fn parse(data: &str) -> Option<Self> {
+        let data = data.trim();
+        if !data.starts_with('{') {
+            return None;
+        }
+
+        let json: serde_json::Value = serde_json::from_str(data).ok()?;
+        let obj = json.as_object()?;
+
+        let mut indicators = std::collections::HashMap::new();
+        for (id, value) in obj {
+            let entry = match value {
+                // Simple: {"id": "#ff6600"}
+                serde_json::Value::String(color) => ManifestEntry {
+                    color: color.clone(),
+                    fade_in_ms: None,
+                    fade_out_ms: None,
+                    blink_on_ms: None,
+                },
+                // Full: {"id": {"color": "#ff6600", "fade_out": 400}}
+                serde_json::Value::Object(obj) => ManifestEntry {
+                    color: obj.get("color")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("#ff6600")
+                        .to_string(),
+                    fade_in_ms: obj.get("fade_in").and_then(|v| v.as_u64()).map(|v| v as u32),
+                    fade_out_ms: obj.get("fade_out").and_then(|v| v.as_u64()).map(|v| v as u32),
+                    blink_on_ms: obj.get("blink_on").and_then(|v| v.as_u64()).map(|v| v as u32),
+                },
+                _ => continue,
+            };
+            indicators.insert(id.clone(), entry);
+        }
+
+        Some(Manifest { indicators })
+    }
+}
+
+/// Parsed signal payload - either legacy single-color or manifest
+#[derive(Debug)]
+pub enum SignalPayload {
+    /// Legacy: single color with optional overrides
+    Single {
+        color: Option<String>,
+        overrides: SignalOverrides,
+    },
+    /// Manifest: multiple indicators with per-indicator state
+    Manifest(Manifest),
+}
+
+impl SignalPayload {
+    /// Parse signal data - auto-detects format
+    pub fn parse(data: &str) -> Self {
+        // Try manifest first (JSON)
+        if let Some(manifest) = Manifest::parse(data) {
+            return SignalPayload::Manifest(manifest);
+        }
+        // Fall back to legacy format
+        let (color, overrides) = SignalOverrides::parse(data);
+        SignalPayload::Single { color, overrides }
+    }
+}
+
 /// Post monitor state
+/// Supports both legacy single-indicator mode and manifest-based multi-indicator mode
 #[derive(Debug)]
 pub struct PostState {
+    /// Legacy single-indicator blink state (used when no manifest)
     pub blink_state: PostBlinkState,
+    /// Multi-indicator states (keyed by session ID from manifest)
+    /// When populated, overrides single blink_state for rendering
+    pub sub_indicators: std::collections::HashMap<String, SubIndicator>,
     pub label: String,
     pub icon: Option<String>,
     pub default_color: String,
@@ -130,7 +235,7 @@ pub struct PostState {
     pub fade_steps: u32,
     /// Allow caller to override fade timing via signal payload
     pub allow_caller_timing: bool,
-    /// Active timer source ID (if any)
+    /// Active timer source ID (if any) - legacy single mode
     pub timer_id: Option<glib::SourceId>,
 }
 
@@ -149,13 +254,11 @@ pub enum AppEvent {
     StreamData(StreamEvent),
     /// D-Bus signal received
     DbusSignal(DbusEvent),
-    /// Post monitor signal received (color can be empty for default)
-    /// If allow_caller_timing is true for this monitor, overrides may be applied
+    /// Post monitor signal received
+    /// Payload can be legacy (single color) or manifest (JSON with multiple indicators)
     PostSignal {
         item_id: String,
-        color: Option<String>,
-        /// Caller-provided timing overrides (only used if allow_caller_timing=true)
-        overrides: SignalOverrides,
+        payload: SignalPayload,
     },
     /// Post blink timer expired (blink_on duration complete)
     PostBlinkTimeout { item_id: String },
@@ -221,6 +324,7 @@ pub struct App {
 
 impl App {
     /// Start the application
+    #[tracing::instrument(skip_all)]
     pub fn start(plugin: XfcePanelPlugin) {
         // Load monitors.toml (Spaceship ground truth)
         let monitors_toml_path = MonitorsToml::default_path();
@@ -439,6 +543,7 @@ impl App {
     }
 
     /// Handle an event
+    #[tracing::instrument(skip(self))]
     fn handle_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::Poll { item_id } => {
@@ -492,8 +597,8 @@ impl App {
                 self.state.borrow_mut().item_errors.remove(&dbus_event.item_id);
                 self.widget.render_all(&self.state.borrow());
             }
-            AppEvent::PostSignal { item_id, color, overrides } => {
-                self.handle_post_signal(&item_id, color, overrides);
+            AppEvent::PostSignal { item_id, payload } => {
+                self.handle_post_signal(&item_id, payload);
             }
             AppEvent::PostBlinkTimeout { item_id } => {
                 self.handle_post_timeout(&item_id);
@@ -534,6 +639,7 @@ impl App {
     }
 
     /// Run/fetch data for a specific item based on its source type
+    #[tracing::instrument(skip(self))]
     fn run_item(&self, item_id: &str) {
         let item = self.state.borrow().config.items
             .iter()
@@ -585,6 +691,7 @@ impl App {
     }
 
     /// Start timers for all command-based items and file watchers for File sources
+    #[tracing::instrument(skip_all)]
     fn start_timers(app: &Rc<RefCell<App>>) {
         let items: Vec<_> = app.borrow().state.borrow().config.items.clone();
 
@@ -753,6 +860,7 @@ impl App {
                 // Initialize PostState
                 let post_state = PostState {
                     blink_state: PostBlinkState::Idle,
+                    sub_indicators: HashMap::new(),
                     label: label.clone(),
                     icon: icon.clone(),
                     default_color: default_color.clone(),
@@ -802,7 +910,8 @@ impl App {
                 let socket_path_clone = socket_path.clone();
 
                 std::thread::spawn(move || {
-                    let mut buf = [0u8; 64];
+                    // Buffer size for manifest payloads (JSON with multiple indicators)
+                    let mut buf = [0u8; 4096];
 
                     loop {
                         match socket.recv(&mut buf) {
@@ -812,16 +921,21 @@ impl App {
                                     Err(_) => continue,
                                 };
 
-                                // Parse color and optional timing overrides
-                                // Format: "#ff6600" or "#ff6600;fade_in=50;fade_out=400"
-                                let (color, overrides) = SignalOverrides::parse(data);
+                                // Parse payload - auto-detects legacy vs manifest format
+                                // Legacy: "#ff6600" or "#ff6600;fade_out=400"
+                                // Manifest: {"session-id": "#ff6600", ...}
+                                let payload = SignalPayload::parse(data);
 
-                                tracing::info!("Blink signal received: {} (overrides: {:?})", item_id, overrides);
+                                tracing::info!("Post signal received: {} ({:?})", item_id,
+                                    match &payload {
+                                        SignalPayload::Single { color, .. } => format!("single: {:?}", color),
+                                        SignalPayload::Manifest(m) => format!("manifest: {} indicators", m.indicators.len()),
+                                    }
+                                );
 
                                 if tx.send(AppEvent::PostSignal {
                                     item_id: item_id.clone(),
-                                    color,
-                                    overrides,
+                                    payload,
                                 }).is_err() {
                                     // Channel closed, exit thread
                                     return;
@@ -842,6 +956,7 @@ impl App {
     }
 
     /// Stop all timers (simplified - just clears the legacy timer)
+    #[tracing::instrument(skip(self))]
     fn stop_timer(&self) {
         if let Some(id) = self.timer_id.borrow_mut().take() {
             id.remove();
@@ -852,6 +967,7 @@ impl App {
     ///
     /// Dialog allows selecting which monitors from monitors.toml to display.
     /// Instance config stores only monitor IDs, not the definitions.
+    #[tracing::instrument(skip(self))]
     fn show_config_dialog(&mut self) {
         use crate::ui::{ConfigDialog, DialogResult};
 
@@ -921,6 +1037,7 @@ impl App {
     }
 
     /// Save configuration (instance config only - ground truth is external)
+    #[tracing::instrument(skip(self))]
     fn save_config(&self) {
         let state = self.state.borrow();
         if let Some(ref path) = state.config_path {
@@ -935,6 +1052,7 @@ impl App {
     /// Reloads monitors.toml and rebuilds the runtime config. monitors.toml is the
     /// complete source of truth - all monitors defined there will be displayed.
     /// New monitors are picked up automatically without panel restart.
+    #[tracing::instrument(skip(self))]
     fn handle_monitors_toml_changed(&mut self) {
         tracing::info!("monitors.toml changed - reloading");
 
@@ -995,11 +1113,13 @@ impl App {
     }
 
     /// Get current time in milliseconds (monotonic)
+    #[tracing::instrument]
     fn now_ms() -> u64 {
         (glib::monotonic_time() / 1000) as u64
     }
 
     /// Start a recurring fade animation timer (~16ms for 60fps)
+    #[tracing::instrument(skip(self, post_state))]
     fn start_fade_timer(&self, item_id: &str, post_state: &mut PostState) {
         let tx = self.tx.clone();
         let id = item_id.to_string();
@@ -1024,7 +1144,10 @@ impl App {
         ));
     }
 
-    /// Handle post signal - implements blink state machine with fades
+    /// Handle post signal - supports both legacy single-color and manifest payloads
+    ///
+    /// Legacy mode: Single blink with optional fade timing
+    /// Manifest mode: Multiple indicators, each with its own color/state
     ///
     /// State transitions (with fade):
     /// - IDLE --[signal]--> FADING_IN (if fade_in_ms > 0) or BLINK_ON (instant)
@@ -1032,14 +1155,93 @@ impl App {
     /// - BLINK_ON --[timeout]--> FADING_OUT (if fade_out_ms > 0) or IDLE (instant)
     /// - FADING_OUT --[complete]--> IDLE
     /// - BLINK_ON --[signal]--> BLINK_OFF_BUFFER (double-tap juice)
-    /// - Any fade --[signal]--> restart fade to new color
-    fn handle_post_signal(&mut self, item_id: &str, color: Option<String>, overrides: SignalOverrides) {
+    #[tracing::instrument(skip(self))]
+    fn handle_post_signal(&mut self, item_id: &str, payload: SignalPayload) {
+        match payload {
+            SignalPayload::Single { color, overrides } => {
+                self.handle_post_signal_legacy(item_id, color, overrides);
+            }
+            SignalPayload::Manifest(manifest) => {
+                self.handle_post_signal_manifest(item_id, manifest);
+            }
+        }
+    }
+
+    /// Handle manifest payload - update sub-indicators to match provider state
+    /// Manifest is authoritative: indicators not in manifest are removed
+    fn handle_post_signal_manifest(&mut self, item_id: &str, manifest: Manifest) {
+        tracing::debug!("Post manifest: {} ({} indicators)", item_id, manifest.indicators.len());
+
+        let mut state = self.state.borrow_mut();
+        let Some(post_state) = state.post_states.get_mut(item_id) else {
+            tracing::warn!("Post manifest for unknown item: {}", item_id);
+            return;
+        };
+
+        // Cancel timers for indicators being removed
+        let current_ids: std::collections::HashSet<_> = post_state.sub_indicators.keys().cloned().collect();
+        let new_ids: std::collections::HashSet<_> = manifest.indicators.keys().cloned().collect();
+
+        for removed_id in current_ids.difference(&new_ids) {
+            if let Some(sub) = post_state.sub_indicators.get_mut(removed_id) {
+                if let Some(timer_id) = sub.timer_id.take() {
+                    timer_id.remove();
+                }
+            }
+        }
+
+        // Remove indicators not in manifest
+        post_state.sub_indicators.retain(|k, _| manifest.indicators.contains_key(k));
+
+        // Update or create indicators from manifest
+        for (sub_id, entry) in manifest.indicators {
+            if let Some(sub) = post_state.sub_indicators.get_mut(&sub_id) {
+                // Update existing - trigger blink if color changed
+                if sub.color != entry.color {
+                    sub.color = entry.color.clone();
+                    // Start blink animation for this indicator
+                    self.start_sub_indicator_blink(item_id, &sub_id, &entry, post_state);
+                }
+            } else {
+                // New indicator - add with blink
+                let sub = SubIndicator {
+                    id: sub_id.clone(),
+                    blink_state: PostBlinkState::Idle,
+                    color: entry.color.clone(),
+                    fade_in_ms: entry.fade_in_ms,
+                    fade_out_ms: entry.fade_out_ms,
+                    blink_on_ms: entry.blink_on_ms,
+                    timer_id: None,
+                };
+                post_state.sub_indicators.insert(sub_id.clone(), sub);
+                self.start_sub_indicator_blink(item_id, &sub_id, &entry, post_state);
+            }
+        }
+
+        // Update rendered output
+        drop(state);
+        self.update_post_output(item_id);
+        self.widget.render_all(&self.state.borrow());
+    }
+
+    /// Start blink animation for a sub-indicator
+    fn start_sub_indicator_blink(&self, _item_id: &str, _sub_id: &str, _entry: &ManifestEntry, _post_state: &mut PostState) {
+        // TODO: Implement per-indicator blink state machine
+        // For now, sub-indicators just display their current color from manifest
+        // Full blink/fade support can be added later
+    }
+
+    /// Handle legacy single-color signal
+    fn handle_post_signal_legacy(&mut self, item_id: &str, color: Option<String>, overrides: SignalOverrides) {
         tracing::debug!("Post signal: {} color={:?} overrides={:?}", item_id, color, overrides);
         let mut state = self.state.borrow_mut();
         let Some(post_state) = state.post_states.get_mut(item_id) else {
             tracing::warn!("Post signal for unknown item: {}", item_id);
             return;
         };
+
+        // Clear sub-indicators when using legacy mode (they're mutually exclusive)
+        post_state.sub_indicators.clear();
 
         // Determine color to use (fall back to resolved default_color)
         let blink_color = color.unwrap_or_else(|| post_state.default_color.clone());
@@ -1132,6 +1334,7 @@ impl App {
     }
 
     /// Handle fade animation tick - update progress and check for completion
+    #[tracing::instrument(skip(self))]
     fn handle_fade_tick(&mut self, item_id: &str) {
         let mut state = self.state.borrow_mut();
         let Some(post_state) = state.post_states.get_mut(item_id) else {
@@ -1223,6 +1426,7 @@ impl App {
     }
 
     /// Handle post blink timeout (blink_on duration complete)
+    #[tracing::instrument(skip(self))]
     fn handle_post_timeout(&mut self, item_id: &str) {
         let mut state = self.state.borrow_mut();
         let Some(post_state) = state.post_states.get_mut(item_id) else {
@@ -1286,6 +1490,11 @@ impl App {
     }
 
     /// Update ParsedOutput for a post monitor based on its current blink state
+    ///
+    /// Supports two rendering modes:
+    /// - Multi-indicator mode: When sub_indicators is populated, renders one icon per indicator
+    /// - Legacy mode: Single indicator with full blink/fade state machine
+    #[tracing::instrument(skip(self))]
     fn update_post_output(&self, item_id: &str) {
         let mut state = self.state.borrow_mut();
         let Some(post_state) = state.post_states.get(item_id) else {
@@ -1293,7 +1502,44 @@ impl App {
             return;
         };
 
-        // Calculate current display color based on state
+        // Multi-indicator mode: render each sub-indicator with its color
+        // Provider sends full state snapshot via manifest, we display it as-is
+        if !post_state.sub_indicators.is_empty() {
+            let mut spans = Vec::new();
+
+            // Sort by ID for stable ordering (session IDs are typically timestamps or UUIDs)
+            let mut sorted_ids: Vec<_> = post_state.sub_indicators.keys().collect();
+            sorted_ids.sort();
+
+            for sub_id in sorted_ids {
+                if let Some(sub) = post_state.sub_indicators.get(sub_id) {
+                    // Each indicator shows the base label with its current color
+                    // Color comes from manifest - provider controls what's active
+                    spans.push(format!(
+                        "<span foreground=\"{}\">{}</span>",
+                        sub.color,
+                        post_state.label
+                    ));
+                }
+            }
+
+            let text = spans.join("");
+            tracing::trace!(
+                "update_post_output [{}]: multi-indicator mode ({} indicators)",
+                item_id,
+                post_state.sub_indicators.len()
+            );
+
+            let output = ParsedOutput {
+                text: Some(text),
+                icon: post_state.icon.clone(),
+                ..Default::default()
+            };
+            state.item_outputs.insert(item_id.to_string(), output);
+            return;
+        }
+
+        // Legacy single-indicator mode with full blink/fade state machine
         let (state_name, color) = match &post_state.blink_state {
             PostBlinkState::Idle => ("idle", post_state.idle_color.clone()),
             PostBlinkState::FadingIn { target_color, progress, .. } => {
@@ -1327,6 +1573,7 @@ impl App {
     }
 
     /// Cleanup before exit
+    #[tracing::instrument(skip(self))]
     fn cleanup(&mut self) {
         self.stop_timer();
         self.save_config();
