@@ -63,10 +63,20 @@ pub struct PopoverDef {
 /// Element that can appear in a popover
 #[derive(Debug, Clone)]
 pub enum PopoverElement {
+    /// Plain text (auto line-wrapped)
     Text(String),
+    /// Pango markup text
+    Markup(String),
+    /// Monospace/preformatted text (for charts, tables, code)
+    Mono(String),
+    /// Image from file path
     Image(String),
+    /// Icon from theme
     Icon(String),
+    /// Progress bar (0-100)
     Bar(u8),
+    /// Horizontal separator
+    Separator,
 }
 
 /// Live stream source definition

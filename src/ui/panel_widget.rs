@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::app::AppState;
-use crate::output::{ParsedOutput, MenuDef, PopoverDef};
+use crate::output::{ParsedOutput, MenuDef, PopoverDef, PopoverElement};
 use crate::exec::CommandRunner;
 use crate::ui::{ContextMenu, PopoverController};
 
@@ -22,8 +22,12 @@ pub struct PanelWidget {
     label: gtk::Label,
     /// Content box (holds text, image, bar)
     content_box: gtk::Box,
-    /// Text value label
+    /// Text value label (used when no groups defined)
     value_label: gtk::Label,
+    /// Group box containers (one per group, contains individual item labels)
+    group_boxes: Vec<gtk::Box>,
+    /// Group popovers (one per group, shows member details on hover)
+    group_popovers: Vec<PopoverController>,
     /// Image widget
     image: gtk::Image,
     /// Progress bar
@@ -44,6 +48,7 @@ pub struct PanelWidget {
 
 impl PanelWidget {
     /// Create a new panel widget
+    #[tracing::instrument(skip(state))]
     pub fn new(state: &AppState) -> Self {
         // Create widgets
         let event_box = gtk::EventBox::new();
@@ -112,6 +117,8 @@ impl PanelWidget {
             label,
             content_box,
             value_label,
+            group_boxes: Vec::new(),
+            group_popovers: Vec::new(),
             image,
             progress_bar,
             click_cmd: click_cmd.clone(),
@@ -140,6 +147,7 @@ impl PanelWidget {
     /// CSS cascade that respects panel constraints, but GTK/XFCE panel doesn't
     /// expose this cleanly. min-height:0 alone doesn't work - font must be explicitly
     /// sized to fit. Formula: (panel_px - 4) * 0.75 → pt
+    #[tracing::instrument(skip(self, state))]
     pub fn apply_font_css(&self, state: &AppState) {
         // HACK: Hardcoded size calc - see doc comment above
         let max_pt = ((state.size - 4) as f64 * 0.75).max(6.0);
@@ -147,10 +155,12 @@ impl PanelWidget {
         let mut css = String::from(".richmon_value {\n");
 
         // Apply font from config, capping size to fit panel
+        // Use monospace fallback after icon font for consistent number/text rendering
         if let Some(ref font) = state.config.font {
             let font_desc = pango::FontDescription::from_string(font);
             if let Some(fam) = font_desc.family() {
-                css.push_str(&format!("    font-family: \"{}\";\n", fam));
+                // Font stack: configured font (icons) → monospace fallback for text
+                css.push_str(&format!("    font-family: \"{}\", \"JetBrains Mono\", \"Fira Code\", monospace;\n", fam));
             }
             let size = font_desc.size();
             let size_pt = if size > 0 {
@@ -160,13 +170,15 @@ impl PanelWidget {
             };
             css.push_str(&format!("    font-size: {:.1}pt;\n", size_pt));
         } else {
+            // No font configured - default to monospace
+            css.push_str("    font-family: \"JetBrains Mono\", \"Fira Code\", monospace;\n");
             css.push_str(&format!("    font-size: {:.1}pt;\n", max_pt));
         }
 
         // Reset GTK label defaults
+        // NOTE: Do NOT set margin here - we use set_margin_end() per-label for group spacing
         css.push_str("    min-height: 0;\n");
         css.push_str("    min-width: 0;\n");
-        css.push_str("    margin: 0;\n");
         css.push_str("    padding: 0;\n");
         css.push_str("}\n");
 
@@ -175,11 +187,13 @@ impl PanelWidget {
     }
 
     /// Get the container widget to add to the panel
+    #[tracing::instrument(skip(self))]
     pub fn container(&self) -> &gtk::EventBox {
         &self.event_box
     }
 
     /// Set orientation
+    #[tracing::instrument(skip(self))]
     pub fn set_orientation(&self, orientation: gtk::Orientation) {
         self.main_box.set_orientation(orientation);
         self.content_box.set_orientation(orientation);
@@ -196,6 +210,7 @@ impl PanelWidget {
     /// If groups are defined in config, renders items by group order with proper pixel
     /// spacing between groups. Monitors not in any group are hidden.
     /// If no groups defined, falls back to rendering all items in order.
+    #[tracing::instrument(skip_all)]
     pub fn render_all(&mut self, state: &AppState) {
         let mut combined_tooltip = String::new();
 
@@ -234,51 +249,79 @@ impl PanelWidget {
 
         // Determine render order: use groups if defined, otherwise fall back to items order
         let has_groups = !state.config.groups.is_empty();
-        let mut combined_text = String::new();
 
         if has_groups {
-            // Render by groups with spacing between them
-            // Groups define display order and which monitors are visible
-            for group in state.config.groups.iter() {
-                let mut group_text = String::new();
+            // Per-group box containers with individual item labels inside
+            // GTK/Pango normalizes font metrics within a container - separate labels in the
+            // same parent box render icons at consistent sizes, unlike labels in different containers
+            self.value_label.set_visible(false);
 
-                // Collect text from all members of this group
+            // Recreate group boxes if count changed
+            if self.group_boxes.len() != state.config.groups.len() {
+                for box_widget in self.group_boxes.drain(..) {
+                    self.content_box.remove(&box_widget);
+                }
+                self.group_popovers.clear();
+
+                // Create fresh box for each group
+                for _ in 0..state.config.groups.len() {
+                    let group_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                    group_box.style_context().add_class("richmon_group");
+                    self.content_box.pack_start(&group_box, false, false, 0);
+                    group_box.show();
+                    self.group_boxes.push(group_box);
+                }
+            }
+
+            // Render each group
+            for (group_idx, group) in state.config.groups.iter().enumerate() {
+                let group_box = &self.group_boxes[group_idx];
+
+                // Clear existing children
+                for child in group_box.children() {
+                    group_box.remove(&child);
+                }
+
+                // Create individual labels for each item in this group
                 for member_id in &group.members {
-                    if let Some(text) = process_item(
+                    process_item(
                         member_id,
                         &state.item_outputs,
                         &mut combined_tooltip,
                         &self.click_cmd,
                         &self.menu_def,
-                    ) {
-                        if !group_text.is_empty() {
-                            group_text.push(' ');
+                    );
+
+                    if let Some(output) = state.item_outputs.get(member_id) {
+                        if let Some(ref text) = output.text {
+                            let label = gtk::Label::new(None);
+                            label.style_context().add_class("richmon_value");
+                            label.set_use_markup(true);
+                            label.set_markup(text);
+                            group_box.pack_start(&label, false, false, 0);
+                            label.show();
                         }
-                        group_text.push_str(&text);
                     }
                 }
 
-                // Add group text to combined output
-                if !group_text.is_empty() {
-                    if !combined_text.is_empty() {
-                        // Add spacing between groups as whitespace chars
-                        // For pixel-perfect spacing, we'd need per-group labels, but this is simpler
-                        // Each 'em' is roughly 1 char width, so we approximate with spaces
-                        // Spacing in pixels / ~6 pixels per space ≈ number of spaces
-                        let spacing = group.spacing;
-                        let space_count = (spacing / 6).max(1) as usize;
-                        combined_text.push_str(&" ".repeat(space_count));
-                    }
-                    combined_text.push_str(&group_text);
-                }
-
-                tracing::trace!(
-                    "Group '{}': {} members, {} chars, {}px spacing after",
-                    group.id, group.members.len(), group_text.len(), group.spacing
-                );
+                // Set group spacing via margin on the group box
+                group_box.set_margin_end(group.spacing as i32);
             }
+
+            tracing::info!(
+                "Rendered {} groups with per-group box containers",
+                state.config.groups.len()
+            );
+
         } else {
             // No groups defined - render all items in config order (legacy behavior)
+            // Hide group boxes, use single value_label
+            for group_box in &self.group_boxes {
+                group_box.set_visible(false);
+            }
+            self.value_label.set_visible(true);
+
+            let mut combined_text = String::new();
             for item in &state.config.items {
                 if let Some(text) = process_item(
                     &item.id,
@@ -292,6 +335,15 @@ impl PanelWidget {
                     }
                     combined_text.push_str(&text);
                 }
+            }
+
+            // Set text on value_label
+            if combined_text.is_empty() {
+                tracing::warn!("No text to display");
+                self.value_label.set_text("—");
+            } else {
+                tracing::info!("Setting markup (no groups): {}", combined_text);
+                self.value_label.set_markup(&combined_text);
             }
         }
 
@@ -336,15 +388,16 @@ impl PanelWidget {
             }
         }
 
-        // Handle popover from first item that has one
+        // Handle popover from first item that has one (legacy single-popover behavior)
+        // TODO: This is superseded by per-group popovers - remove once group popovers are stable
         if self.popover_def.borrow().is_none() {
             for item in &state.config.items {
                 if let Some(output) = state.item_outputs.get(&item.id) {
                     if let Some(ref popover) = output.popover {
                         *self.popover_def.borrow_mut() = Some(popover.clone());
                         if self.popover_controller.borrow().is_none() {
-                            let controller = PopoverController::new(&self.event_box, popover);
-                            controller.connect_hover(&self.event_box, popover.delay_ms);
+                            let controller = PopoverController::new(&self.event_box, Some(popover));
+                            controller.connect_hover(&self.event_box);
                             *self.popover_controller.borrow_mut() = Some(controller);
                         } else if let Some(ref controller) = *self.popover_controller.borrow() {
                             controller.update(popover);
@@ -364,16 +417,6 @@ impl PanelWidget {
             }
         }
 
-        // Display combined text (font handled by CSS in apply_font_css)
-        if !combined_text.is_empty() {
-            tracing::debug!("Setting markup ({} groups): {}", state.config.groups.len(), combined_text);
-            self.value_label.set_markup(&combined_text);
-            self.value_label.set_visible(true);
-        } else {
-            tracing::debug!("No text to display");
-            self.value_label.set_visible(false);
-        }
-
         // Display combined tooltip or default
         if !combined_tooltip.is_empty() {
             self.event_box.set_tooltip_markup(Some(&combined_tooltip));
@@ -391,6 +434,7 @@ impl PanelWidget {
     }
 
     /// Render single parsed output (legacy compatibility)
+    #[tracing::instrument(skip_all)]
     pub fn render(&mut self, output: &ParsedOutput, _state: &AppState) {
         // Text (font handled by CSS in apply_font_css)
         if let Some(ref text) = output.text {
@@ -450,6 +494,7 @@ impl PanelWidget {
     }
 
     /// Apply CSS styles
+    #[tracing::instrument(skip(self))]
     fn apply_css(&self, css: &str) {
         if let Err(e) = self.css_provider.load_from_data(css.as_bytes()) {
             eprintln!("richmon: CSS error: {}", e);
@@ -467,6 +512,7 @@ impl PanelWidget {
     ///
     /// Handles both left-click (command execution) and right-click (context menu).
     /// Uses Rc<RefCell<>> for interior mutability since GTK callbacks can't capture mut refs.
+    #[tracing::instrument(skip_all)]
     fn setup_click_handler(
         &self,
         click_cmd: Rc<RefCell<Option<String>>>,

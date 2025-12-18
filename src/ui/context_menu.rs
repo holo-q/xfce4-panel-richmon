@@ -23,6 +23,7 @@ impl ContextMenu {
     ///
     /// # Returns
     /// A fully constructed gtk::Menu ready to be shown
+    #[tracing::instrument(skip(_parent_widget))]
     pub fn build(menu_def: &MenuDef, _parent_widget: &gtk::Widget) -> gtk::Menu {
         let menu = gtk::Menu::new();
 
@@ -41,6 +42,7 @@ impl ContextMenu {
     /// - Action: clickable item that runs a command
     /// - Separator: visual divider
     /// - Submenu: nested menu with its own items
+    #[tracing::instrument(skip(menu))]
     fn build_menu_item(menu: &gtk::Menu, item: &MenuItem) {
         match item {
             MenuItem::Action { label, cmd, icon, confirm } => {
@@ -114,6 +116,7 @@ impl ContextMenu {
     ///
     /// # Returns
     /// true if user clicked OK/Yes, false if cancelled
+    #[tracing::instrument(skip(parent))]
     fn show_confirmation_dialog(parent: &gtk::Widget, message: &str) -> bool {
         let window = parent
             .toplevel()
@@ -140,6 +143,7 @@ impl ContextMenu {
     /// # Arguments
     /// * `menu` - The menu to show
     /// * `event` - The button press event that triggered the menu
+    #[tracing::instrument(skip(menu, event))]
     pub fn popup(menu: &gtk::Menu, event: &gdk::EventButton) {
         // popup_easy is deprecated but simpler; alternatively use popup_at_pointer
         // For now, use the simpler popup_at_pointer with None to show at cursor
@@ -153,6 +157,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[tracing::instrument]
     fn test_build_simple_menu() {
         gtk::init().ok();
 
@@ -182,6 +187,7 @@ mod tests {
     }
 
     #[test]
+    #[tracing::instrument]
     fn test_build_submenu() {
         gtk::init().ok();
 

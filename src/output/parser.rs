@@ -17,6 +17,7 @@ pub struct Parser;
 impl Parser {
     /// Extract raw inner content for tags that support pango markup.
     /// Returns the content and the input with those tags replaced by placeholders.
+    #[tracing::instrument(skip(output))]
     fn extract_pango_content(output: &str) -> (Option<String>, Option<String>, String) {
         let mut txt_content = None;
         let mut tool_content = None;
@@ -57,6 +58,7 @@ impl Parser {
     }
 
     /// Parse command output into structured elements
+    #[tracing::instrument(skip(output))]
     pub fn parse(output: &str) -> ParsedOutput {
         let output = output.trim();
 
@@ -155,6 +157,7 @@ impl Parser {
     }
 
     /// Parse stream tag attributes
+    #[tracing::instrument(skip(e))]
     fn parse_stream_attrs(e: &quick_xml::events::BytesStart) -> Option<StreamDef> {
         let mut stream_type = String::new();
         let mut path = String::new();
@@ -188,6 +191,7 @@ impl Parser {
     }
 
     /// Parse popover tag and its content
+    #[tracing::instrument(skip(reader, start))]
     fn parse_popover(
         reader: &mut Reader<&[u8]>,
         start: &quick_xml::events::BytesStart,
@@ -259,12 +263,14 @@ impl Parser {
     }
 
     /// Parse menu tag and its items
+    #[tracing::instrument(skip(reader))]
     fn parse_menu(reader: &mut Reader<&[u8]>) -> Option<MenuDef> {
         let items = Self::parse_menu_items(reader, "menu");
         Some(MenuDef { items })
     }
 
     /// Parse menu items recursively
+    #[tracing::instrument(skip(reader))]
     fn parse_menu_items(reader: &mut Reader<&[u8]>, end_tag: &str) -> Vec<MenuItem> {
         let mut items = Vec::new();
 
@@ -353,12 +359,14 @@ mod tests {
     use super::*;
 
     #[test]
+    #[tracing::instrument]
     fn test_plain_text() {
         let output = Parser::parse("Hello World");
         assert_eq!(output.text, Some("Hello World".to_string()));
     }
 
     #[test]
+    #[tracing::instrument]
     fn test_genmon_tags() {
         let output = Parser::parse("<txt>CPU: 45%</txt><bar>45</bar><tool>Tooltip</tool>");
         assert_eq!(output.text, Some("CPU: 45%".to_string()));
@@ -367,6 +375,7 @@ mod tests {
     }
 
     #[test]
+    #[tracing::instrument]
     fn test_bar_clamping() {
         let output = Parser::parse("<bar>150</bar>");
         assert_eq!(output.bar, Some(100));

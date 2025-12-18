@@ -11,6 +11,7 @@ impl CommandRunner {
     ///
     /// Runs the command asynchronously using glib's spawn mechanism
     /// to avoid blocking the GTK main loop.
+    #[tracing::instrument(skip_all, fields(command = %command))]
     pub fn spawn<F>(command: &str, callback: F)
     where
         F: FnOnce(Result<String>) + 'static,
@@ -25,6 +26,7 @@ impl CommandRunner {
     }
 
     /// Run a command synchronously and capture output
+    #[tracing::instrument]
     fn run_command(command: &str) -> Result<String> {
         let output = Command::new("sh")
             .args(["-c", command])
@@ -41,6 +43,7 @@ impl CommandRunner {
     }
 
     /// Spawn a click command (fire-and-forget)
+    #[tracing::instrument]
     pub fn spawn_click(command: &str) {
         let command = command.to_string();
 

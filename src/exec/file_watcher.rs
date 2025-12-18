@@ -54,6 +54,7 @@ impl FileWatcherManager {
     ///
     /// # Arguments
     /// * `tx` - glib channel to send FileChangeEvents to GTK main loop
+    #[tracing::instrument(skip_all)]
     pub fn new(tx: glib::Sender<FileChangeEvent>) -> anyhow::Result<Self> {
         let (event_tx, event_rx) = channel();
         let watched_paths = Arc::new(Mutex::new(HashMap::new()));
@@ -92,6 +93,7 @@ impl FileWatcherManager {
     /// * `debounce_ms` - Minimum time between change notifications (milliseconds)
     ///
     /// If the file doesn't exist, watches the parent directory and waits for creation.
+    #[tracing::instrument(skip(self))]
     pub fn watch(&self, path: PathBuf, item_id: String, debounce_ms: u32) -> anyhow::Result<()> {
         let watch_path = if path.exists() {
             path.clone()
@@ -136,6 +138,7 @@ impl FileWatcherManager {
     }
 
     /// Stop watching a file
+    #[tracing::instrument(skip(self))]
     pub fn unwatch(&self, path: &Path) -> anyhow::Result<()> {
         let watch_path = if path.exists() {
             path
@@ -157,6 +160,7 @@ impl FileWatcherManager {
     ///
     /// Receives inotify events, debounces them, reads file contents,
     /// and sends FileChangeEvents to the GTK main loop.
+    #[tracing::instrument(skip_all)]
     fn event_loop(
         event_rx: std::sync::mpsc::Receiver<notify::Result<Event>>,
         watched_paths: Arc<Mutex<HashMap<PathBuf, (String, u32)>>>,

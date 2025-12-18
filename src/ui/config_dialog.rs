@@ -26,6 +26,7 @@ impl ConfigDialog {
     ///
     /// Shows available monitors from monitors.toml and lets user select which
     /// ones to display. Returns the updated InstanceConfig with selected monitor IDs.
+    #[tracing::instrument(skip(parent))]
     pub fn run(
         parent: &gtk::Window,
         monitors_toml: &MonitorsToml,
@@ -192,6 +193,7 @@ impl ConfigDialog {
     }
 
     /// Get human-readable description for a monitor
+    #[tracing::instrument]
     fn get_monitor_description(toml: &MonitorsToml, monitor_id: &str) -> String {
         if let Some(channel) = monitor_id.strip_prefix("post.") {
             if let Some(def) = toml.post.get(channel) {

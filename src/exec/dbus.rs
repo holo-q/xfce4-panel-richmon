@@ -52,6 +52,7 @@ pub struct DbusManager {
 
 impl DbusManager {
     /// Create a new D-Bus manager
+    #[tracing::instrument(skip_all)]
     pub fn new(tx: glib::Sender<DbusEvent>) -> Self {
         Self {
             tx,
@@ -63,6 +64,7 @@ impl DbusManager {
     ///
     /// # Arguments
     /// * `spec` - The subscription specification
+    #[tracing::instrument(skip(self), fields(item_id = %spec.item_id, bus = %spec.bus, interface = %spec.interface, signal = %spec.signal))]
     pub fn subscribe(&self, spec: DbusSpec) -> anyhow::Result<()> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let item_id = spec.item_id.clone();
@@ -93,6 +95,7 @@ impl DbusManager {
     }
 
     /// Cancel a subscription by item ID
+    #[tracing::instrument(skip(self))]
     pub fn unsubscribe(&self, item_id: &str) {
         let flags = self.stop_flags.lock().unwrap();
         if let Some(flag) = flags.get(item_id) {
@@ -101,6 +104,7 @@ impl DbusManager {
     }
 
     /// Cancel all subscriptions
+    #[tracing::instrument(skip_all)]
     pub fn unsubscribe_all(&self) {
         let flags = self.stop_flags.lock().unwrap();
         for flag in flags.values() {
@@ -109,6 +113,7 @@ impl DbusManager {
     }
 
     /// Signal loop - connects and listens until stopped
+    #[tracing::instrument(skip_all, fields(item_id = %spec.item_id, bus = %spec.bus, interface = %spec.interface, signal = %spec.signal))]
     fn signal_loop(
         spec: &DbusSpec,
         tx: &glib::Sender<DbusEvent>,
@@ -189,6 +194,7 @@ impl DbusManager {
     }
 
     /// Convert a D-Bus message body to a string representation
+    #[tracing::instrument(skip_all)]
     fn message_to_string(msg: &zbus::Message) -> String {
         // Try to get the body as a dynamic Value and serialize it
         match msg.body().deserialize::<zbus::zvariant::OwnedValue>() {
@@ -202,6 +208,7 @@ impl DbusManager {
 }
 
 impl Drop for DbusManager {
+    #[tracing::instrument(skip_all)]
     fn drop(&mut self) {
         self.unsubscribe_all();
     }

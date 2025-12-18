@@ -42,6 +42,7 @@ impl StreamManager {
     ///
     /// # Arguments
     /// * `tx` - glib channel to send StreamEvents to GTK main loop
+    #[tracing::instrument(skip_all)]
     pub fn new(tx: glib::Sender<StreamEvent>) -> Self {
         Self {
             tx,
@@ -57,6 +58,7 @@ impl StreamManager {
     /// # Arguments
     /// * `path` - Path to the Unix socket
     /// * `item_id` - ID of the config item (for routing)
+    #[tracing::instrument(skip(self))]
     pub fn subscribe_socket(&self, path: &Path, item_id: String) -> anyhow::Result<()> {
         let path_buf = path.to_path_buf();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -90,6 +92,7 @@ impl StreamManager {
     /// # Arguments
     /// * `path` - Path to the FIFO
     /// * `item_id` - ID of the config item (for routing)
+    #[tracing::instrument(skip(self))]
     pub fn subscribe_fifo(&self, path: &Path, item_id: String) -> anyhow::Result<()> {
         let path_buf = path.to_path_buf();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -115,6 +118,7 @@ impl StreamManager {
     }
 
     /// Cancel a stream subscription by path
+    #[tracing::instrument(skip(self))]
     pub fn unsubscribe(&self, path: &Path) {
         let flags = self.stop_flags.lock().unwrap();
         if let Some(flag) = flags.get(path) {
@@ -123,6 +127,7 @@ impl StreamManager {
     }
 
     /// Cancel all stream subscriptions
+    #[tracing::instrument(skip_all)]
     pub fn unsubscribe_all(&self) {
         let flags = self.stop_flags.lock().unwrap();
         for flag in flags.values() {
@@ -131,6 +136,7 @@ impl StreamManager {
     }
 
     /// Socket reader loop - connects and reads lines until stopped
+    #[tracing::instrument(skip_all, fields(path = %path.display(), item_id))]
     fn socket_reader_loop(
         path: &PathBuf,
         item_id: &str,
@@ -206,6 +212,7 @@ impl StreamManager {
     ///
     /// FIFOs block on open until a writer connects, then return EOF when
     /// all writers close. We reopen to wait for the next writer.
+    #[tracing::instrument(skip_all, fields(path = %path.display(), item_id))]
     fn fifo_reader_loop(
         path: &PathBuf,
         item_id: &str,
@@ -266,6 +273,7 @@ impl StreamManager {
 }
 
 impl Drop for StreamManager {
+    #[tracing::instrument(skip_all)]
     fn drop(&mut self) {
         self.unsubscribe_all();
     }
