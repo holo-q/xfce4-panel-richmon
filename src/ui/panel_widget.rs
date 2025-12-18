@@ -192,39 +192,121 @@ impl PanelWidget {
     }
 
     /// Render all items from state
+    ///
+    /// If groups are defined in config, renders items by group order with proper pixel
+    /// spacing between groups. Monitors not in any group are hidden.
+    /// If no groups defined, falls back to rendering all items in order.
     pub fn render_all(&mut self, state: &AppState) {
-        // Combine all item outputs into display
-        let mut combined_text = String::new();
         let mut combined_tooltip = String::new();
 
+        // Clear shared state for each render
+        *self.click_cmd.borrow_mut() = None;
+        *self.menu_def.borrow_mut() = None;
+
+        // Helper to process an item's output
+        let process_item = |item_id: &str, item_outputs: &std::collections::HashMap<String, ParsedOutput>,
+                            combined_tooltip: &mut String, click_cmd: &Rc<RefCell<Option<String>>>,
+                            menu_def: &Rc<RefCell<Option<MenuDef>>>| -> Option<String> {
+            let output = item_outputs.get(item_id)?;
+
+            // Collect tooltip
+            if let Some(ref tooltip) = output.tooltip {
+                if !combined_tooltip.is_empty() {
+                    combined_tooltip.push_str("\n────────────\n");
+                }
+                combined_tooltip.push_str(tooltip);
+            }
+
+            // Capture first click command
+            if click_cmd.borrow().is_none() {
+                *click_cmd.borrow_mut() = output.txtclick_cmd.clone()
+                    .or_else(|| output.click_cmd.clone())
+                    .or_else(|| output.iconclick_cmd.clone());
+            }
+
+            // Capture first menu definition
+            if menu_def.borrow().is_none() {
+                *menu_def.borrow_mut() = output.menu.clone();
+            }
+
+            output.text.clone()
+        };
+
+        // Determine render order: use groups if defined, otherwise fall back to items order
+        let has_groups = !state.config.groups.is_empty();
+        let mut combined_text = String::new();
+
+        if has_groups {
+            // Render by groups with spacing between them
+            // Groups define display order and which monitors are visible
+            for group in state.config.groups.iter() {
+                let mut group_text = String::new();
+
+                // Collect text from all members of this group
+                for member_id in &group.members {
+                    if let Some(text) = process_item(
+                        member_id,
+                        &state.item_outputs,
+                        &mut combined_tooltip,
+                        &self.click_cmd,
+                        &self.menu_def,
+                    ) {
+                        if !group_text.is_empty() {
+                            group_text.push(' ');
+                        }
+                        group_text.push_str(&text);
+                    }
+                }
+
+                // Add group text to combined output
+                if !group_text.is_empty() {
+                    if !combined_text.is_empty() {
+                        // Add spacing between groups as whitespace chars
+                        // For pixel-perfect spacing, we'd need per-group labels, but this is simpler
+                        // Each 'em' is roughly 1 char width, so we approximate with spaces
+                        // Spacing in pixels / ~6 pixels per space ≈ number of spaces
+                        let spacing = group.spacing;
+                        let space_count = (spacing / 6).max(1) as usize;
+                        combined_text.push_str(&" ".repeat(space_count));
+                    }
+                    combined_text.push_str(&group_text);
+                }
+
+                tracing::trace!(
+                    "Group '{}': {} members, {} chars, {}px spacing after",
+                    group.id, group.members.len(), group_text.len(), group.spacing
+                );
+            }
+        } else {
+            // No groups defined - render all items in config order (legacy behavior)
+            for item in &state.config.items {
+                if let Some(text) = process_item(
+                    &item.id,
+                    &state.item_outputs,
+                    &mut combined_tooltip,
+                    &self.click_cmd,
+                    &self.menu_def,
+                ) {
+                    if !combined_text.is_empty() {
+                        combined_text.push(' ');
+                    }
+                    combined_text.push_str(&text);
+                }
+            }
+        }
+
+        // Handle image/icon from first item that has one
         for item in &state.config.items {
             if let Some(output) = state.item_outputs.get(&item.id) {
-                // Append text from each item
-                if let Some(ref text) = output.text {
-                    if !combined_text.is_empty() {
-                        combined_text.push_str(" ");
-                    }
-                    combined_text.push_str(text);
-                }
-
-                // Append tooltips
-                if let Some(ref tooltip) = output.tooltip {
-                    if !combined_tooltip.is_empty() {
-                        combined_tooltip.push_str("\n────────────\n");
-                    }
-                    combined_tooltip.push_str(tooltip);
-                }
-
-                // Use first image/icon found
                 if self.image.pixbuf().is_none() {
                     if let Some(ref path) = output.image {
                         self.image.set_from_file(Some(path));
-                        // Pack dynamically - image before label (position 0)
                         if self.image.parent().is_none() {
                             self.content_box.pack_start(&self.image, false, false, 0);
                             self.content_box.reorder_child(&self.image, 0);
                         }
                         self.image.show();
+                        break;
                     } else if let Some(ref icon) = output.icon {
                         self.image.set_from_icon_name(Some(icon), gtk::IconSize::Button);
                         if self.image.parent().is_none() {
@@ -232,53 +314,50 @@ impl PanelWidget {
                             self.content_box.reorder_child(&self.image, 0);
                         }
                         self.image.show();
+                        break;
                     }
                 }
+            }
+        }
 
-                // Use first bar found
-                if !self.progress_bar.is_visible() {
+        // Handle progress bar from first item that has one
+        if !self.progress_bar.is_visible() {
+            for item in &state.config.items {
+                if let Some(output) = state.item_outputs.get(&item.id) {
                     if let Some(value) = output.bar {
                         self.progress_bar.set_fraction(value as f64 / 100.0);
-                        // Pack dynamically - progress bar after label
                         if self.progress_bar.parent().is_none() {
                             self.content_box.pack_end(&self.progress_bar, false, false, 0);
                         }
                         self.progress_bar.show();
+                        break;
                     }
                 }
+            }
+        }
 
-                // Use first click command found
-                if self.click_cmd.borrow().is_none() {
-                    *self.click_cmd.borrow_mut() = output.txtclick_cmd.clone()
-                        .or_else(|| output.click_cmd.clone())
-                        .or_else(|| output.iconclick_cmd.clone());
-                }
-
-                // Use first menu definition found
-                if self.menu_def.borrow().is_none() {
-                    *self.menu_def.borrow_mut() = output.menu.clone();
-                }
-
-                // Use first popover definition found
-                if self.popover_def.borrow().is_none() {
+        // Handle popover from first item that has one
+        if self.popover_def.borrow().is_none() {
+            for item in &state.config.items {
+                if let Some(output) = state.item_outputs.get(&item.id) {
                     if let Some(ref popover) = output.popover {
                         *self.popover_def.borrow_mut() = Some(popover.clone());
-
-                        // Create popover controller if this is the first popover
                         if self.popover_controller.borrow().is_none() {
                             let controller = PopoverController::new(&self.event_box, popover);
                             controller.connect_hover(&self.event_box, popover.delay_ms);
                             *self.popover_controller.borrow_mut() = Some(controller);
-                        } else {
-                            // Update existing popover
-                            if let Some(ref controller) = *self.popover_controller.borrow() {
-                                controller.update(popover);
-                            }
+                        } else if let Some(ref controller) = *self.popover_controller.borrow() {
+                            controller.update(popover);
                         }
+                        break;
                     }
                 }
+            }
+        }
 
-                // Apply CSS from any item
+        // Apply CSS from all items
+        for item in &state.config.items {
+            if let Some(output) = state.item_outputs.get(&item.id) {
                 if let Some(ref css) = output.css {
                     self.apply_css(css);
                 }
@@ -287,7 +366,7 @@ impl PanelWidget {
 
         // Display combined text (font handled by CSS in apply_font_css)
         if !combined_text.is_empty() {
-            tracing::debug!("Setting markup: {}", combined_text);
+            tracing::debug!("Setting markup ({} groups): {}", state.config.groups.len(), combined_text);
             self.value_label.set_markup(&combined_text);
             self.value_label.set_visible(true);
         } else {

@@ -9,6 +9,10 @@
 //! - Processes events in a background thread
 //! - Sends updates to GTK main loop via glib::Sender
 //! - Debouncing prevents excessive file reads during rapid changes
+//!
+//! Tracing:
+//! - All events logged at debug level for diagnostics
+//! - View with: RUST_LOG=richmon=debug journalctl -t richmon -f
 
 use notify::{
     Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
@@ -18,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tracing::{debug, error, info, warn};
 
 /// Event sent when a watched file changes
 #[derive(Debug, Clone)]
@@ -111,18 +116,19 @@ impl FileWatcherManager {
 
         // Log that we're watching this file
         if path.exists() {
-            eprintln!(
-                "richmon: watching {} for item {} (debounce: {}ms)",
-                path.display(),
-                item_id,
-                debounce_ms
+            info!(
+                path = %path.display(),
+                item_id = %item_id,
+                debounce_ms = debounce_ms,
+                "File watcher registered for existing file"
             );
         } else {
-            eprintln!(
-                "richmon: watching for creation of {} for item {} (debounce: {}ms)",
-                path.display(),
-                item_id,
-                debounce_ms
+            info!(
+                path = %path.display(),
+                watch_path = %watch_path.display(),
+                item_id = %item_id,
+                debounce_ms = debounce_ms,
+                "File watcher registered for creation (watching parent)"
             );
         }
 
@@ -157,14 +163,23 @@ impl FileWatcherManager {
         last_events: Arc<Mutex<HashMap<PathBuf, Instant>>>,
         tx: glib::Sender<FileChangeEvent>,
     ) {
+        debug!("File watcher event loop started");
+
         while let Ok(result) = event_rx.recv() {
             match result {
                 Ok(event) => {
+                    debug!(
+                        kind = ?event.kind,
+                        paths = ?event.paths,
+                        "inotify event received"
+                    );
+
                     // Only care about modify/create events (ignore delete, access, etc.)
                     if !matches!(
                         event.kind,
                         EventKind::Modify(_) | EventKind::Create(_)
                     ) {
+                        debug!(kind = ?event.kind, "Ignoring non-modify/create event");
                         continue;
                     }
 
@@ -172,14 +187,25 @@ impl FileWatcherManager {
                     for path in event.paths {
                         // Check if this is a path we're watching
                         let watched = watched_paths.lock().unwrap();
+                        let watched_keys: Vec<_> = watched.keys().cloned().collect();
                         let (item_id, debounce_ms) = match watched.get(&path) {
                             Some(data) => data.clone(),
                             None => {
-                                // Not a file we're watching - might be in parent dir
+                                debug!(
+                                    event_path = %path.display(),
+                                    watched_paths = ?watched_keys,
+                                    "Event path not in watched set - skipping"
+                                );
                                 continue;
                             }
                         };
                         drop(watched);
+
+                        debug!(
+                            path = %path.display(),
+                            item_id = %item_id,
+                            "Matched watched path"
+                        );
 
                         // Debounce: check if enough time has passed since last event
                         let now = Instant::now();
@@ -187,14 +213,24 @@ impl FileWatcherManager {
 
                         let should_process = if let Some(&last_time) = last_events_guard.get(&path)
                         {
-                            now.duration_since(last_time)
-                                >= Duration::from_millis(debounce_ms as u64)
+                            let elapsed = now.duration_since(last_time);
+                            let threshold = Duration::from_millis(debounce_ms as u64);
+                            if elapsed >= threshold {
+                                true
+                            } else {
+                                debug!(
+                                    path = %path.display(),
+                                    elapsed_ms = elapsed.as_millis(),
+                                    debounce_ms = debounce_ms,
+                                    "Debouncing - too soon since last event"
+                                );
+                                false
+                            }
                         } else {
                             true // First event for this file
                         };
 
                         if !should_process {
-                            // Too soon - skip this event (debouncing)
                             continue;
                         }
 
@@ -205,6 +241,13 @@ impl FileWatcherManager {
                         // Read file contents
                         match std::fs::read_to_string(&path) {
                             Ok(contents) => {
+                                info!(
+                                    path = %path.display(),
+                                    item_id = %item_id,
+                                    bytes = contents.len(),
+                                    "File changed - sending update"
+                                );
+
                                 // Send to GTK main loop via glib channel
                                 let change_event = FileChangeEvent {
                                     path: path.clone(),
@@ -213,23 +256,29 @@ impl FileWatcherManager {
                                 };
 
                                 if let Err(e) = tx.send(change_event) {
-                                    eprintln!(
-                                        "richmon: failed to send file change event: {}",
-                                        e
+                                    error!(
+                                        error = %e,
+                                        "Failed to send file change event to GTK"
                                     );
                                 }
                             }
                             Err(e) => {
-                                eprintln!("richmon: failed to read {}: {}", path.display(), e);
+                                warn!(
+                                    path = %path.display(),
+                                    error = %e,
+                                    "Failed to read changed file"
+                                );
                             }
                         }
                     }
                 }
                 Err(e) => {
-                    eprintln!("richmon: file watch error: {}", e);
+                    error!(error = %e, "File watch error from inotify");
                 }
             }
         }
+
+        warn!("File watcher event loop ended - channel closed");
     }
 }
 

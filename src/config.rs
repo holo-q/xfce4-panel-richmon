@@ -24,6 +24,10 @@ pub struct MonitorsToml {
     /// Metadata section
     pub meta: MonitorsMeta,
 
+    /// Global defaults for post monitors (fade/blink timing)
+    #[serde(default)]
+    pub post_defaults: PostDefaults,
+
     /// Post monitors (event-driven blinkers)
     #[serde(default)]
     pub post: HashMap<String, PostMonitorDef>,
@@ -35,6 +39,10 @@ pub struct MonitorsToml {
     /// File monitors (inotify polling)
     #[serde(default)]
     pub file: HashMap<String, FileMonitorDef>,
+
+    /// Groups - define display order and visual separation
+    #[serde(default)]
+    pub group: HashMap<String, GroupDef>,
 }
 
 /// Metadata from monitors.toml
@@ -54,6 +62,37 @@ pub struct MonitorsMeta {
 
 fn default_true() -> bool { true }
 
+/// Global defaults for post monitors - applied when per-monitor value not set
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PostDefaults {
+    /// Blink on duration in ms (time at active color before fade out)
+    pub blink_on_ms: u32,
+    /// Blink off buffer duration in ms (double-tap juice)
+    pub blink_off_ms: u32,
+    /// Fade in duration in ms (0 = instant)
+    pub fade_in_ms: u32,
+    /// Fade out duration in ms (0 = instant)
+    pub fade_out_ms: u32,
+    /// Number of animation steps (higher = smoother, ~30 for 60fps)
+    pub fade_steps: u32,
+    /// Allow signal payload to override fade timing
+    pub allow_caller_timing: bool,
+}
+
+impl Default for PostDefaults {
+    fn default() -> Self {
+        Self {
+            blink_on_ms: 400,
+            blink_off_ms: 75,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            fade_steps: 30,
+            allow_caller_timing: false,
+        }
+    }
+}
+
 /// Post monitor definition from TOML
 #[derive(Debug, Clone, Deserialize)]
 pub struct PostMonitorDef {
@@ -68,13 +107,23 @@ pub struct PostMonitorDef {
     #[serde(default = "default_idle_color")]
     pub idle_color: String,
 
-    /// Blink on duration in ms
-    #[serde(default = "default_blink_on")]
-    pub blink_on_ms: u32,
+    /// Blink on duration in ms (overrides global default)
+    pub blink_on_ms: Option<u32>,
 
-    /// Blink off buffer duration in ms (for double-tap juice)
-    #[serde(default = "default_blink_off")]
-    pub blink_off_ms: u32,
+    /// Blink off buffer duration in ms (overrides global default)
+    pub blink_off_ms: Option<u32>,
+
+    /// Fade in duration in ms (overrides global default)
+    pub fade_in_ms: Option<u32>,
+
+    /// Fade out duration in ms (overrides global default)
+    pub fade_out_ms: Option<u32>,
+
+    /// Number of animation steps (overrides global default)
+    pub fade_steps: Option<u32>,
+
+    /// Allow signal payload to override fade timing (overrides global default)
+    pub allow_caller_timing: Option<bool>,
 }
 
 /// Command monitor definition from TOML
@@ -98,6 +147,43 @@ pub struct FileMonitorDef {
     #[serde(default = "default_debounce")]
     pub debounce_ms: u32,
 }
+
+/// Group definition from TOML - defines display order and visual separation
+///
+/// Groups control how monitors are visually organized in the panel:
+/// - `members`: List of monitor IDs in display order (e.g., "command.sol", "post.babel")
+/// - `spacing`: Pixels of space after this group (visual separation from next group)
+///
+/// Future extensions (TODO: implement in richmon):
+/// - `icon`: Group header icon (for collapsible mode)
+/// - `tooltip`: Hover text for group
+/// - `collapsed`: Start collapsed (show only icon)
+/// - `visible_when`: Conditional visibility expression
+/// - `click_action`: Command to run when group header clicked
+#[derive(Debug, Clone, Deserialize)]
+pub struct GroupDef {
+    /// Monitor IDs in display order (e.g., ["command.sol", "command.eth"])
+    #[serde(default)]
+    pub members: Vec<String>,
+
+    /// Pixels of space after this group
+    #[serde(default = "default_group_spacing")]
+    pub spacing: u32,
+
+    // --- Future fields (reserved, not yet implemented) ---
+    // #[serde(default)]
+    // pub icon: Option<String>,
+    // #[serde(default)]
+    // pub tooltip: Option<String>,
+    // #[serde(default)]
+    // pub collapsed: bool,
+    // #[serde(default)]
+    // pub visible_when: Option<String>,
+    // #[serde(default)]
+    // pub click_action: Option<String>,
+}
+
+fn default_group_spacing() -> u32 { 8 }
 
 // Defaults
 fn default_interval() -> u32 { 30000 }
@@ -201,25 +287,35 @@ impl MonitorsToml {
     }
 
     /// Resolve a monitor ID to a DataSource
+    ///
+    /// Returns the full prefixed ID (e.g., "post.babel", "command.sol") to match group member IDs.
     pub fn resolve(&self, monitor_id: &str) -> Option<(String, DataSource)> {
         if let Some(channel) = monitor_id.strip_prefix("post.") {
             if let Some(def) = self.post.get(channel) {
-                return Some((channel.to_string(), DataSource::Post {
+                // Apply global defaults with per-monitor overrides
+                let defaults = &self.post_defaults;
+                // Return full prefixed ID to match group member references
+                return Some((monitor_id.to_string(), DataSource::Post {
                     channel: channel.to_string(),
                     label: def.label.clone(),
                     icon: None,
                     // Resolve @system and @theme_selected_bg_color to actual hex colors
                     default_color: resolve_color(&def.default_color),
                     idle_color: resolve_color(&def.idle_color),
-                    blink_on_ms: def.blink_on_ms,
-                    blink_off_ms: def.blink_off_ms,
+                    blink_on_ms: def.blink_on_ms.unwrap_or(defaults.blink_on_ms),
+                    blink_off_ms: def.blink_off_ms.unwrap_or(defaults.blink_off_ms),
+                    fade_in_ms: def.fade_in_ms.unwrap_or(defaults.fade_in_ms),
+                    fade_out_ms: def.fade_out_ms.unwrap_or(defaults.fade_out_ms),
+                    fade_steps: def.fade_steps.unwrap_or(defaults.fade_steps),
+                    allow_caller_timing: def.allow_caller_timing.unwrap_or(defaults.allow_caller_timing),
                 }));
             }
         }
 
         if let Some(id) = monitor_id.strip_prefix("command.") {
             if let Some(def) = self.command.get(id) {
-                return Some((id.to_string(), DataSource::Command {
+                // Return full prefixed ID to match group member references
+                return Some((monitor_id.to_string(), DataSource::Command {
                     command: def.command.clone(),
                     interval_ms: def.interval_ms,
                 }));
@@ -228,7 +324,8 @@ impl MonitorsToml {
 
         if let Some(id) = monitor_id.strip_prefix("file.") {
             if let Some(def) = self.file.get(id) {
-                return Some((id.to_string(), DataSource::File {
+                // Return full prefixed ID to match group member references
+                return Some((monitor_id.to_string(), DataSource::File {
                     path: def.path.clone(),
                     debounce_ms: def.debounce_ms,
                 }));
@@ -303,6 +400,9 @@ pub struct Config {
     /// Monitor items (resolved from MonitorsToml)
     pub items: Vec<MonitorItem>,
 
+    /// Groups (resolved from MonitorsToml, defines display order and spacing)
+    pub groups: Vec<Group>,
+
     /// Whether to show a label
     pub use_label: bool,
 
@@ -316,10 +416,34 @@ pub struct Config {
     pub single_row: bool,
 }
 
+/// Runtime group definition - resolved from MonitorsToml
+///
+/// Groups define display order and visual separation between monitor sets.
+/// Monitors not in any group are hidden. Group order = display order.
+#[derive(Debug, Clone)]
+pub struct Group {
+    /// Group identifier
+    pub id: String,
+
+    /// Member monitor IDs in display order
+    pub members: Vec<String>,
+
+    /// Pixels of space after this group (before next group)
+    pub spacing: u32,
+
+    // --- Future fields (TODO: implement when needed) ---
+    // pub icon: Option<String>,
+    // pub tooltip: Option<String>,
+    // pub collapsed: bool,
+    // pub visible_when: Option<String>,
+    // pub click_action: Option<String>,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
             items: vec![],
+            groups: vec![],
             use_label: false,
             label: String::new(),
             font: None,
@@ -330,6 +454,10 @@ impl Default for Config {
 
 impl Config {
     /// Build runtime Config from MonitorsToml + InstanceConfig
+    ///
+    /// Items are resolved from instance.monitor_ids (all available monitors).
+    /// Groups are resolved from toml.group and define display order + spacing.
+    /// Monitors not in any group are hidden. Group order = display order.
     pub fn build(toml: &MonitorsToml, instance: &InstanceConfig) -> Self {
         let mut items = Vec::new();
 
@@ -345,8 +473,31 @@ impl Config {
             }
         }
 
+        // Resolve groups from TOML
+        // Group order in TOML determines display order
+        // Note: HashMap iteration order is not guaranteed, so groups are sorted by name
+        // for deterministic ordering. In the future, consider using a Vec or IndexMap in TOML.
+        let mut groups: Vec<Group> = toml.group.iter()
+            .map(|(name, def)| Group {
+                id: name.clone(),
+                members: def.members.clone(),
+                spacing: def.spacing,
+            })
+            .collect();
+
+        // Sort groups by name for deterministic order (crypto < config < claude alphabetically)
+        // TODO: Consider adding an explicit `order` field to GroupDef for custom ordering
+        groups.sort_by(|a, b| a.id.cmp(&b.id));
+
+        tracing::debug!(
+            "Config built: {} items, {} groups",
+            items.len(),
+            groups.len()
+        );
+
         Config {
             items,
+            groups,
             use_label: instance.use_label,
             label: instance.label.clone(),
             font: toml.meta.font.clone(),
@@ -427,7 +578,7 @@ pub enum DataSource {
         signal: String,
     },
 
-    /// Post monitor - event-driven blinker
+    /// Post monitor - event-driven blinker with optional fade effects
     Post {
         channel: String,
         label: String,
@@ -436,6 +587,14 @@ pub enum DataSource {
         idle_color: String,
         blink_on_ms: u32,
         blink_off_ms: u32,
+        /// Fade in duration (0 = instant)
+        fade_in_ms: u32,
+        /// Fade out duration (0 = instant)
+        fade_out_ms: u32,
+        /// Animation steps for fades
+        fade_steps: u32,
+        /// Allow caller to override fade timing via signal payload
+        allow_caller_timing: bool,
     },
 }
 
@@ -448,10 +607,21 @@ pub enum DataSource {
 #[serde(default)]
 pub struct LegacyConfig {
     pub items: Vec<LegacyMonitorItem>,
+    #[serde(default)]
+    pub groups: Vec<LegacyGroup>,
     pub use_label: bool,
     pub label: String,
     pub font: Option<String>,
     pub single_row: bool,
+}
+
+/// Legacy group format for JSON serialization
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyGroup {
+    pub id: String,
+    pub members: Vec<String>,
+    #[serde(default = "default_group_spacing")]
+    pub spacing: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -500,8 +670,18 @@ pub enum LegacyDataSource {
         blink_on_ms: u32,
         #[serde(default = "default_blink_off")]
         blink_off_ms: u32,
+        #[serde(default)]
+        fade_in_ms: u32,
+        #[serde(default)]
+        fade_out_ms: u32,
+        #[serde(default = "default_fade_steps")]
+        fade_steps: u32,
+        #[serde(default)]
+        allow_caller_timing: bool,
     },
 }
+
+fn default_fade_steps() -> u32 { 30 }
 
 fn default_bus() -> String { "session".to_string() }
 
@@ -509,6 +689,7 @@ impl Default for LegacyConfig {
     fn default() -> Self {
         LegacyConfig {
             items: vec![],
+            groups: vec![],
             use_label: false,
             label: String::new(),
             font: None,
@@ -525,6 +706,11 @@ impl From<LegacyConfig> for Config {
                 id: item.id,
                 source: item.source.into(),
                 format: item.format,
+            }).collect(),
+            groups: legacy.groups.into_iter().map(|g| Group {
+                id: g.id,
+                members: g.members,
+                spacing: g.spacing,
             }).collect(),
             use_label: legacy.use_label,
             label: legacy.label,
@@ -547,8 +733,8 @@ impl From<LegacyDataSource> for DataSource {
                 DataSource::Fifo { path },
             LegacyDataSource::Dbus { bus, path, interface, signal } =>
                 DataSource::Dbus { bus, path, interface, signal },
-            LegacyDataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms } =>
-                DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms },
+            LegacyDataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms, fade_in_ms, fade_out_ms, fade_steps, allow_caller_timing } =>
+                DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms, fade_in_ms, fade_out_ms, fade_steps, allow_caller_timing },
         }
     }
 }
@@ -561,6 +747,11 @@ impl From<Config> for LegacyConfig {
                 id: item.id,
                 source: item.source.into(),
                 format: item.format,
+            }).collect(),
+            groups: config.groups.into_iter().map(|g| LegacyGroup {
+                id: g.id,
+                members: g.members,
+                spacing: g.spacing,
             }).collect(),
             use_label: config.use_label,
             label: config.label,
@@ -583,8 +774,8 @@ impl From<DataSource> for LegacyDataSource {
                 LegacyDataSource::Fifo { path },
             DataSource::Dbus { bus, path, interface, signal } =>
                 LegacyDataSource::Dbus { bus, path, interface, signal },
-            DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms } =>
-                LegacyDataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms },
+            DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms, fade_in_ms, fade_out_ms, fade_steps, allow_caller_timing } =>
+                LegacyDataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms, fade_in_ms, fade_out_ms, fade_steps, allow_caller_timing },
         }
     }
 }

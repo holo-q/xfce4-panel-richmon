@@ -47,19 +47,18 @@ libc = "0.2"
 thiserror = "1"
 anyhow = "1"
 
-# Logging - tracing ecosystem for structured, async-safe logging
+# Logging - using shared spaceship-std for centralized logging config
 # Sink: journald (view with: journalctl -t richmon)
-# Level: RUST_LOG env var (default: info), e.g. RUST_LOG=richmon=debug
+# Level: Centralized ~/Workspace/Data/logging.json, hot-reloaded on SIGHUP
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-journald = "0.3"
+spaceship-std = { version = "0.1", path = "../../Lib/spaceship-std" }
 
 # Serialization (JSON config for legacy, TOML for ground truth)
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 
-# Directories
+# Directories (for config paths)
 dirs = "5"
 
 [build-dependencies]

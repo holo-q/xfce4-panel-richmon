@@ -15,19 +15,101 @@ use crate::output::{Parser, ParsedOutput};
 
 /// Post monitor blink state machine
 ///
-/// State transitions:
-/// - IDLE --[signal]--> BLINK_ON (start timer)
-/// - BLINK_ON --[timeout]--> IDLE
+/// State transitions (with fade):
+/// - IDLE --[signal]--> FADING_IN --[complete]--> BLINK_ON --[timeout]--> FADING_OUT --[complete]--> IDLE
+/// - Any fade state --[signal]--> restart fade from current color
 /// - BLINK_ON --[signal]--> BLINK_OFF_BUFFER (double-tap juice: brief off before new blink)
 /// - BLINK_OFF_BUFFER --[timeout]--> BLINK_ON
+///
+/// When fade_in_ms/fade_out_ms is 0, transitions are instant (no fade state).
 #[derive(Debug, Clone, PartialEq)]
 pub enum PostBlinkState {
     /// Idle - showing dim/idle color
     Idle,
-    /// Blink on - showing active color
-    BlinkOn { color: String },
+    /// Fading in - transitioning from idle to active color
+    FadingIn {
+        target_color: String,
+        progress: f32,        // 0.0 to 1.0
+        start_time_ms: u64,   // glib::monotonic_time() / 1000 at start
+    },
+    /// Blink on - showing active color (waiting for timeout to fade out)
+    /// effective_fade_out_ms: caller-overridden fade_out duration (or default if no override)
+    BlinkOn { color: String, effective_fade_out_ms: u32 },
+    /// Fading out - transitioning from active to idle color
+    FadingOut {
+        from_color: String,
+        progress: f32,        // 0.0 to 1.0
+        start_time_ms: u64,
+    },
     /// Brief off buffer between rapid signals (double-tap juice)
     BlinkOffBuffer { pending_color: String },
+}
+
+/// Parse a hex color string to RGB components
+fn parse_hex_color(hex: &str) -> Option<(u8, u8, u8)> {
+    let hex = hex.trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+/// Interpolate between two colors (linear RGB lerp)
+fn lerp_color(from: &str, to: &str, t: f32) -> String {
+    let t = t.clamp(0.0, 1.0);
+
+    let (r1, g1, b1) = parse_hex_color(from).unwrap_or((85, 85, 85));  // #555555
+    let (r2, g2, b2) = parse_hex_color(to).unwrap_or((255, 102, 0));   // #ff6600
+
+    let r = (r1 as f32 + (r2 as f32 - r1 as f32) * t) as u8;
+    let g = (g1 as f32 + (g2 as f32 - g1 as f32) * t) as u8;
+    let b = (b1 as f32 + (b2 as f32 - b1 as f32) * t) as u8;
+
+    format!("#{:02x}{:02x}{:02x}", r, g, b)
+}
+
+/// Signal payload overrides for caller-controlled timing
+/// Parsed from semicolon-delimited format: "#ff6600;fade_in=50;fade_out=400;blink_on=200"
+#[derive(Debug, Default, Clone)]
+pub struct SignalOverrides {
+    pub fade_in_ms: Option<u32>,
+    pub fade_out_ms: Option<u32>,
+    pub blink_on_ms: Option<u32>,
+}
+
+impl SignalOverrides {
+    /// Parse signal payload into color and overrides
+    /// Format: "#ff6600" or "#ff6600;fade_in=50;fade_out=400;blink_on=200"
+    pub fn parse(data: &str) -> (Option<String>, SignalOverrides) {
+        let parts: Vec<&str> = data.split(';').collect();
+        let mut overrides = SignalOverrides::default();
+
+        // First part is color (if starts with #)
+        let color = if parts.first().map(|s| s.starts_with('#')).unwrap_or(false) {
+            Some(parts[0].to_string())
+        } else {
+            None
+        };
+
+        // Parse key=value pairs
+        for part in parts.iter().skip(if color.is_some() { 1 } else { 0 }) {
+            if let Some((key, val)) = part.split_once('=') {
+                if let Ok(ms) = val.parse::<u32>() {
+                    match key.trim() {
+                        "fade_in" => overrides.fade_in_ms = Some(ms),
+                        "fade_out" => overrides.fade_out_ms = Some(ms),
+                        "blink_on" => overrides.blink_on_ms = Some(ms),
+                        _ => {} // Ignore unknown keys
+                    }
+                }
+            }
+        }
+
+        (color, overrides)
+    }
 }
 
 /// Post monitor state
@@ -40,6 +122,14 @@ pub struct PostState {
     pub idle_color: String,
     pub blink_on_ms: u32,
     pub blink_off_ms: u32,
+    /// Fade in duration (0 = instant)
+    pub fade_in_ms: u32,
+    /// Fade out duration (0 = instant)
+    pub fade_out_ms: u32,
+    /// Animation steps for fades
+    pub fade_steps: u32,
+    /// Allow caller to override fade timing via signal payload
+    pub allow_caller_timing: bool,
     /// Active timer source ID (if any)
     pub timer_id: Option<glib::SourceId>,
 }
@@ -60,11 +150,21 @@ pub enum AppEvent {
     /// D-Bus signal received
     DbusSignal(DbusEvent),
     /// Post monitor signal received (color can be empty for default)
-    PostSignal { item_id: String, color: Option<String> },
-    /// Post blink timer expired
+    /// If allow_caller_timing is true for this monitor, overrides may be applied
+    PostSignal {
+        item_id: String,
+        color: Option<String>,
+        /// Caller-provided timing overrides (only used if allow_caller_timing=true)
+        overrides: SignalOverrides,
+    },
+    /// Post blink timer expired (blink_on duration complete)
     PostBlinkTimeout { item_id: String },
+    /// Post fade animation tick (~16ms interval during fades)
+    PostFadeTick { item_id: String },
     /// monitors.toml changed (ground truth live reload)
     MonitorsTomlChanged,
+    /// Restart all timers/watchers (after config change adds new monitors)
+    RestartTimers,
     /// Initial render after startup
     InitialRender,
     /// Manual refresh requested (via remote-event)
@@ -133,20 +233,27 @@ impl App {
                         font: None,
                         single_row: true,
                     },
+                    post_defaults: Default::default(),
                     post: HashMap::new(),
                     command: HashMap::new(),
                     file: HashMap::new(),
+                    group: HashMap::new(),
                 }
             });
 
         // Load instance config (which monitors this instance displays)
+        // monitors.toml is the complete source of truth - use ALL available monitors
+        // This allows adding new monitors without panel restart or config file editing
         let config_path = plugin.config_path();
-        let instance_config = config_path
+        let mut instance_config = config_path
             .as_ref()
             .and_then(|p| InstanceConfig::load(p).ok())
             .unwrap_or_default();
 
-        // Build runtime config from ground truth + instance config
+        // Override monitor_ids with all available from monitors.toml (source of truth)
+        instance_config.monitor_ids = monitors_toml.available_ids();
+
+        // Build runtime config from ground truth
         let config = Config::build(&monitors_toml, &instance_config);
 
         tracing::info!(
@@ -189,12 +296,34 @@ impl App {
 
             match RecommendedWatcher::new(
                 move |res: notify::Result<notify::Event>| {
-                    if let Ok(event) = res {
-                        // Only trigger on modify/create events
-                        if matches!(event.kind, notify::EventKind::Modify(_) | notify::EventKind::Create(_)) {
-                            if event.paths.iter().any(|p| p.ends_with("monitors.toml")) {
-                                tx_clone.send(AppEvent::MonitorsTomlChanged).ok();
+                    match &res {
+                        Ok(event) => {
+                            tracing::debug!(
+                                kind = ?event.kind,
+                                paths = ?event.paths,
+                                "monitors.toml watcher received inotify event"
+                            );
+
+                            // Only trigger on modify/create events
+                            if matches!(event.kind, notify::EventKind::Modify(_) | notify::EventKind::Create(_)) {
+                                if event.paths.iter().any(|p| p.ends_with("monitors.toml")) {
+                                    tracing::info!("monitors.toml changed - triggering reload");
+                                    tx_clone.send(AppEvent::MonitorsTomlChanged).ok();
+                                } else {
+                                    tracing::debug!(
+                                        paths = ?event.paths,
+                                        "Event paths don't match monitors.toml - ignoring"
+                                    );
+                                }
+                            } else {
+                                tracing::debug!(
+                                    kind = ?event.kind,
+                                    "Non-modify/create event - ignoring"
+                                );
                             }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "monitors.toml watcher error");
                         }
                     }
                 },
@@ -273,10 +402,27 @@ impl App {
         }
 
         // Set up event handler
+        // RestartTimers is handled specially at top level (needs Rc access for start_timers)
         {
             let app_ref = app.clone();
             rx.attach(None, move |event| {
-                app_ref.borrow_mut().handle_event(event);
+                match event {
+                    AppEvent::RestartTimers => {
+                        tracing::info!("Restarting timers/watchers for new monitors");
+                        // Clear existing managers - they'll be recreated by start_timers
+                        {
+                            let mut app = app_ref.borrow_mut();
+                            app.file_watcher = None;
+                            app.stream_manager = None;
+                            app.dbus_manager = None;
+                        }
+                        App::start_timers(&app_ref);
+                        app_ref.borrow().tx.send(AppEvent::InitialRender).ok();
+                    }
+                    _ => {
+                        app_ref.borrow_mut().handle_event(event);
+                    }
+                }
                 glib::ControlFlow::Continue
             });
         }
@@ -316,10 +462,16 @@ impl App {
             }
             AppEvent::ItemError { item_id, error } => {
                 self.state.borrow_mut().item_errors.insert(item_id.clone(), error.clone());
-                eprintln!("richmon: item {} error: {}", item_id, error);
+                tracing::warn!(item_id = %item_id, error = %error, "Item execution error");
             }
             AppEvent::FileChanged(file_event) => {
                 // File watcher detected a change - parse and update
+                tracing::info!(
+                    item_id = %file_event.item_id,
+                    path = %file_event.path.display(),
+                    bytes = file_event.contents.len(),
+                    "FileChanged event received - updating display"
+                );
                 let parsed = Parser::parse(&file_event.contents);
                 self.state.borrow_mut().item_outputs.insert(file_event.item_id.clone(), parsed);
                 self.state.borrow_mut().item_errors.remove(&file_event.item_id);
@@ -340,14 +492,21 @@ impl App {
                 self.state.borrow_mut().item_errors.remove(&dbus_event.item_id);
                 self.widget.render_all(&self.state.borrow());
             }
-            AppEvent::PostSignal { item_id, color } => {
-                self.handle_post_signal(&item_id, color);
+            AppEvent::PostSignal { item_id, color, overrides } => {
+                self.handle_post_signal(&item_id, color, overrides);
             }
             AppEvent::PostBlinkTimeout { item_id } => {
                 self.handle_post_timeout(&item_id);
             }
+            AppEvent::PostFadeTick { item_id } => {
+                self.handle_fade_tick(&item_id);
+            }
             AppEvent::MonitorsTomlChanged => {
                 self.handle_monitors_toml_changed();
+            }
+            AppEvent::RestartTimers => {
+                // Handled at top level in event loop (needs Rc access)
+                unreachable!("RestartTimers should be handled at top level");
             }
             AppEvent::InitialRender => {
                 // Render initial state (post monitors are already in item_outputs from start_timers)
@@ -588,7 +747,7 @@ impl App {
 
         // Set up Post monitor Unix sockets and initialize states
         for item in &items {
-            if let DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms } = &item.source {
+            if let DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms, fade_in_ms, fade_out_ms, fade_steps, allow_caller_timing } = &item.source {
                 let socket_path = format!("/tmp/richmon-post-{}.sock", channel);
 
                 // Initialize PostState
@@ -600,6 +759,10 @@ impl App {
                     idle_color: idle_color.clone(),
                     blink_on_ms: *blink_on_ms,
                     blink_off_ms: *blink_off_ms,
+                    fade_in_ms: *fade_in_ms,
+                    fade_out_ms: *fade_out_ms,
+                    fade_steps: *fade_steps,
+                    allow_caller_timing: *allow_caller_timing,
                     timer_id: None,
                 };
 
@@ -649,18 +812,16 @@ impl App {
                                     Err(_) => continue,
                                 };
 
-                                // Parse color if provided, or None for default
-                                let color = if data.is_empty() || !data.starts_with('#') {
-                                    None
-                                } else {
-                                    Some(data.to_string())
-                                };
+                                // Parse color and optional timing overrides
+                                // Format: "#ff6600" or "#ff6600;fade_in=50;fade_out=400"
+                                let (color, overrides) = SignalOverrides::parse(data);
 
-                                tracing::info!("Blink signal received: {}", item_id);
+                                tracing::info!("Blink signal received: {} (overrides: {:?})", item_id, overrides);
 
                                 if tx.send(AppEvent::PostSignal {
                                     item_id: item_id.clone(),
                                     color,
+                                    overrides,
                                 }).is_err() {
                                     // Channel closed, exit thread
                                     return;
@@ -764,16 +925,16 @@ impl App {
         let state = self.state.borrow();
         if let Some(ref path) = state.config_path {
             if let Err(e) = state.instance_config.save(path) {
-                eprintln!("richmon: failed to save instance config: {}", e);
+                tracing::error!(path = %path.display(), error = %e, "Failed to save instance config");
             }
         }
     }
 
     /// Handle monitors.toml change (ground truth live reload)
     ///
-    /// Reloads monitors.toml and rebuilds the runtime config, preserving the
-    /// instance config (which monitors are displayed). This enables live editing
-    /// of monitor definitions without restarting the panel.
+    /// Reloads monitors.toml and rebuilds the runtime config. monitors.toml is the
+    /// complete source of truth - all monitors defined there will be displayed.
+    /// New monitors are picked up automatically without panel restart.
     fn handle_monitors_toml_changed(&mut self) {
         tracing::info!("monitors.toml changed - reloading");
 
@@ -786,8 +947,23 @@ impl App {
             }
         };
 
-        // Rebuild runtime config from fresh toml + existing instance config
-        let instance_config = self.state.borrow().instance_config.clone();
+        // monitors.toml is the complete source of truth - use ALL available monitors
+        // This allows adding new monitors without panel restart
+        let available_ids = monitors_toml.available_ids();
+        let old_count = self.state.borrow().instance_config.monitor_ids.len();
+        let new_count = available_ids.len();
+        let monitors_changed = old_count != new_count;
+
+        tracing::debug!(
+            "Monitor IDs: {} -> {} (changed: {})",
+            old_count, new_count, monitors_changed
+        );
+
+        // Update instance config to include all monitors from toml
+        let mut instance_config = self.state.borrow().instance_config.clone();
+        instance_config.monitor_ids = available_ids;
+
+        // Rebuild runtime config with updated instance config
         let new_config = Config::build(&monitors_toml, &instance_config);
 
         tracing::info!(
@@ -795,33 +971,70 @@ impl App {
             new_config.items.len()
         );
 
-        // Update state with new config
+        // Update state with new config and instance config
         {
             let mut state = self.state.borrow_mut();
+            state.instance_config = instance_config;
             state.config = new_config;
-            // Clear outputs - they'll be refreshed
+            // Clear outputs - they'll be refreshed by RestartTimers
             state.item_outputs.clear();
             state.item_errors.clear();
-            // Note: post_states are preserved - they'll be reinitialized by start_timers
+            state.post_states.clear();
         }
 
-        // Re-render with new config
-        self.widget.render_all(&self.state.borrow());
-
-        // Note: Full restart of monitors would require stopping existing timers/watchers
-        // and calling start_timers again. For now we just update visual config.
-        // A panel restart will pick up new monitor definitions.
-        tracing::info!("monitors.toml reload complete - restart panel for new monitors");
+        // If monitor count changed, restart timers to create new sockets/watchers
+        // Otherwise just re-render (timer restart is handled at top level with Rc access)
+        if monitors_changed {
+            tracing::info!("Monitor count changed - triggering timer restart");
+            self.tx.send(AppEvent::RestartTimers).ok();
+        } else {
+            // Just visual changes - re-render without restart
+            self.widget.render_all(&self.state.borrow());
+            tracing::info!("monitors.toml reload complete (visual only)");
+        }
     }
 
-    /// Handle post signal - implements blink state machine
+    /// Get current time in milliseconds (monotonic)
+    fn now_ms() -> u64 {
+        (glib::monotonic_time() / 1000) as u64
+    }
+
+    /// Start a recurring fade animation timer (~16ms for 60fps)
+    fn start_fade_timer(&self, item_id: &str, post_state: &mut PostState) {
+        let tx = self.tx.clone();
+        let id = item_id.to_string();
+        let interval_ms = if post_state.fade_steps > 0 {
+            // Calculate interval from fade duration and steps
+            let fade_duration = match &post_state.blink_state {
+                PostBlinkState::FadingIn { .. } => post_state.fade_in_ms,
+                PostBlinkState::FadingOut { .. } => post_state.fade_out_ms,
+                _ => 16, // fallback
+            };
+            (fade_duration / post_state.fade_steps).max(16) // min 16ms (~60fps)
+        } else {
+            16
+        };
+
+        post_state.timer_id = Some(glib::timeout_add_local(
+            std::time::Duration::from_millis(interval_ms as u64),
+            move || {
+                tx.send(AppEvent::PostFadeTick { item_id: id.clone() }).ok();
+                glib::ControlFlow::Continue
+            },
+        ));
+    }
+
+    /// Handle post signal - implements blink state machine with fades
     ///
-    /// State transitions:
-    /// - IDLE --[signal]--> BLINK_ON
+    /// State transitions (with fade):
+    /// - IDLE --[signal]--> FADING_IN (if fade_in_ms > 0) or BLINK_ON (instant)
+    /// - FADING_IN --[complete]--> BLINK_ON
+    /// - BLINK_ON --[timeout]--> FADING_OUT (if fade_out_ms > 0) or IDLE (instant)
+    /// - FADING_OUT --[complete]--> IDLE
     /// - BLINK_ON --[signal]--> BLINK_OFF_BUFFER (double-tap juice)
-    /// - BLINK_OFF_BUFFER stays in buffer, pending_color updated
-    fn handle_post_signal(&mut self, item_id: &str, color: Option<String>) {
-        tracing::debug!("Post signal: {} color={:?}", item_id, color);
+    /// - Any fade --[signal]--> restart fade to new color
+    fn handle_post_signal(&mut self, item_id: &str, color: Option<String>, overrides: SignalOverrides) {
+        tracing::debug!("Post signal: {} color={:?} overrides={:?}", item_id, color, overrides);
         let mut state = self.state.borrow_mut();
         let Some(post_state) = state.post_states.get_mut(item_id) else {
             tracing::warn!("Post signal for unknown item: {}", item_id);
@@ -830,7 +1043,26 @@ impl App {
 
         // Determine color to use (fall back to resolved default_color)
         let blink_color = color.unwrap_or_else(|| post_state.default_color.clone());
-        tracing::debug!("Post blink: {} -> {} (state: {:?})", item_id, blink_color, post_state.blink_state);
+
+        // Apply caller overrides if allowed (timing is per-signal, not persistent)
+        let effective_fade_in = if post_state.allow_caller_timing {
+            overrides.fade_in_ms.unwrap_or(post_state.fade_in_ms)
+        } else {
+            post_state.fade_in_ms
+        };
+        let effective_fade_out = if post_state.allow_caller_timing {
+            overrides.fade_out_ms.unwrap_or(post_state.fade_out_ms)
+        } else {
+            post_state.fade_out_ms
+        };
+        let effective_blink_on = if post_state.allow_caller_timing {
+            overrides.blink_on_ms.unwrap_or(post_state.blink_on_ms)
+        } else {
+            post_state.blink_on_ms
+        };
+
+        tracing::debug!("Post blink: {} -> {} (state: {:?}, fade_in={}ms)",
+            item_id, blink_color, post_state.blink_state, effective_fade_in);
 
         // Cancel any existing timer
         if let Some(timer_id) = post_state.timer_id.take() {
@@ -838,19 +1070,40 @@ impl App {
         }
 
         match &post_state.blink_state {
-            PostBlinkState::Idle => {
-                // Transition to BLINK_ON
-                post_state.blink_state = PostBlinkState::BlinkOn { color: blink_color };
-                let duration = post_state.blink_on_ms;
-                let tx = self.tx.clone();
-                let id = item_id.to_string();
-
-                post_state.timer_id = Some(glib::timeout_add_local_once(
-                    std::time::Duration::from_millis(duration as u64),
-                    move || {
-                        tx.send(AppEvent::PostBlinkTimeout { item_id: id }).ok();
-                    },
-                ));
+            PostBlinkState::Idle | PostBlinkState::FadingOut { .. } => {
+                // Start fade in (or instant if fade_in_ms == 0)
+                if effective_fade_in > 0 {
+                    post_state.blink_state = PostBlinkState::FadingIn {
+                        target_color: blink_color,
+                        progress: 0.0,
+                        start_time_ms: Self::now_ms(),
+                    };
+                    self.start_fade_timer(item_id, post_state);
+                } else {
+                    // Instant on - go straight to BlinkOn
+                    post_state.blink_state = PostBlinkState::BlinkOn {
+                        color: blink_color,
+                        effective_fade_out_ms: effective_fade_out,
+                    };
+                    let duration = effective_blink_on;
+                    let tx = self.tx.clone();
+                    let id = item_id.to_string();
+                    post_state.timer_id = Some(glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(duration as u64),
+                        move || {
+                            tx.send(AppEvent::PostBlinkTimeout { item_id: id }).ok();
+                        },
+                    ));
+                }
+            }
+            PostBlinkState::FadingIn { .. } => {
+                // Already fading in - restart with new target color
+                post_state.blink_state = PostBlinkState::FadingIn {
+                    target_color: blink_color,
+                    progress: 0.0,
+                    start_time_ms: Self::now_ms(),
+                };
+                self.start_fade_timer(item_id, post_state);
             }
             PostBlinkState::BlinkOn { .. } => {
                 // Double-tap juice: transition to BLINK_OFF_BUFFER
@@ -858,7 +1111,6 @@ impl App {
                 let duration = post_state.blink_off_ms;
                 let tx = self.tx.clone();
                 let id = item_id.to_string();
-
                 post_state.timer_id = Some(glib::timeout_add_local_once(
                     std::time::Duration::from_millis(duration as u64),
                     move || {
@@ -879,7 +1131,98 @@ impl App {
         self.widget.render_all(&self.state.borrow());
     }
 
-    /// Handle post blink timeout
+    /// Handle fade animation tick - update progress and check for completion
+    fn handle_fade_tick(&mut self, item_id: &str) {
+        let mut state = self.state.borrow_mut();
+        let Some(post_state) = state.post_states.get_mut(item_id) else {
+            return;
+        };
+
+        let now = Self::now_ms();
+
+        match &post_state.blink_state {
+            PostBlinkState::FadingIn { target_color, start_time_ms, .. } => {
+                let elapsed = now.saturating_sub(*start_time_ms);
+                let progress = if post_state.fade_in_ms > 0 {
+                    (elapsed as f32 / post_state.fade_in_ms as f32).min(1.0)
+                } else {
+                    1.0
+                };
+
+                if progress >= 1.0 {
+                    // Fade in complete - transition to BlinkOn
+                    // Use default fade_out_ms (caller overrides only available at signal time)
+                    if let Some(timer_id) = post_state.timer_id.take() {
+                        timer_id.remove();
+                    }
+                    let color = target_color.clone();
+                    post_state.blink_state = PostBlinkState::BlinkOn {
+                        color,
+                        effective_fade_out_ms: post_state.fade_out_ms,
+                    };
+
+                    // Start blink_on timeout
+                    let duration = post_state.blink_on_ms;
+                    let tx = self.tx.clone();
+                    let id = item_id.to_string();
+                    post_state.timer_id = Some(glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(duration as u64),
+                        move || {
+                            tx.send(AppEvent::PostBlinkTimeout { item_id: id }).ok();
+                        },
+                    ));
+                } else {
+                    // Update progress
+                    let target = target_color.clone();
+                    let start = *start_time_ms;
+                    post_state.blink_state = PostBlinkState::FadingIn {
+                        target_color: target,
+                        progress,
+                        start_time_ms: start,
+                    };
+                }
+            }
+            PostBlinkState::FadingOut { from_color, start_time_ms, .. } => {
+                let elapsed = now.saturating_sub(*start_time_ms);
+                let progress = if post_state.fade_out_ms > 0 {
+                    (elapsed as f32 / post_state.fade_out_ms as f32).min(1.0)
+                } else {
+                    1.0
+                };
+
+                if progress >= 1.0 {
+                    // Fade out complete - transition to Idle
+                    if let Some(timer_id) = post_state.timer_id.take() {
+                        timer_id.remove();
+                    }
+                    post_state.blink_state = PostBlinkState::Idle;
+                } else {
+                    // Update progress
+                    let from = from_color.clone();
+                    let start = *start_time_ms;
+                    post_state.blink_state = PostBlinkState::FadingOut {
+                        from_color: from,
+                        progress,
+                        start_time_ms: start,
+                    };
+                }
+            }
+            _ => {
+                // Not in a fade state - stop timer
+                if let Some(timer_id) = post_state.timer_id.take() {
+                    timer_id.remove();
+                }
+                return;
+            }
+        }
+
+        // Update the rendered output
+        drop(state);
+        self.update_post_output(item_id);
+        self.widget.render_all(&self.state.borrow());
+    }
+
+    /// Handle post blink timeout (blink_on duration complete)
     fn handle_post_timeout(&mut self, item_id: &str) {
         let mut state = self.state.borrow_mut();
         let Some(post_state) = state.post_states.get_mut(item_id) else {
@@ -889,27 +1232,50 @@ impl App {
         post_state.timer_id = None;
 
         match &post_state.blink_state {
-            PostBlinkState::BlinkOn { .. } => {
-                // Timeout from BLINK_ON -> IDLE
-                post_state.blink_state = PostBlinkState::Idle;
+            PostBlinkState::BlinkOn { color, effective_fade_out_ms } => {
+                // Timeout from BLINK_ON -> start fade out (or instant to IDLE)
+                // Use the effective_fade_out_ms stored from the signal (may include caller override)
+                if *effective_fade_out_ms > 0 {
+                    let from = color.clone();
+                    post_state.blink_state = PostBlinkState::FadingOut {
+                        from_color: from,
+                        progress: 0.0,
+                        start_time_ms: Self::now_ms(),
+                    };
+                    self.start_fade_timer(item_id, post_state);
+                } else {
+                    post_state.blink_state = PostBlinkState::Idle;
+                }
             }
             PostBlinkState::BlinkOffBuffer { pending_color } => {
-                // Timeout from BLINK_OFF_BUFFER -> BLINK_ON with pending color
+                // Timeout from BLINK_OFF_BUFFER -> start fade in or instant BlinkOn
                 let color = pending_color.clone();
-                post_state.blink_state = PostBlinkState::BlinkOn { color };
-                let duration = post_state.blink_on_ms;
-                let tx = self.tx.clone();
-                let id = item_id.to_string();
-
-                post_state.timer_id = Some(glib::timeout_add_local_once(
-                    std::time::Duration::from_millis(duration as u64),
-                    move || {
-                        tx.send(AppEvent::PostBlinkTimeout { item_id: id }).ok();
-                    },
-                ));
+                if post_state.fade_in_ms > 0 {
+                    post_state.blink_state = PostBlinkState::FadingIn {
+                        target_color: color,
+                        progress: 0.0,
+                        start_time_ms: Self::now_ms(),
+                    };
+                    self.start_fade_timer(item_id, post_state);
+                } else {
+                    // No fade - use default fade_out_ms for the BlinkOn state
+                    post_state.blink_state = PostBlinkState::BlinkOn {
+                        color,
+                        effective_fade_out_ms: post_state.fade_out_ms,
+                    };
+                    let duration = post_state.blink_on_ms;
+                    let tx = self.tx.clone();
+                    let id = item_id.to_string();
+                    post_state.timer_id = Some(glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(duration as u64),
+                        move || {
+                            tx.send(AppEvent::PostBlinkTimeout { item_id: id }).ok();
+                        },
+                    ));
+                }
             }
-            PostBlinkState::Idle => {
-                // Shouldn't happen, but safe to ignore
+            _ => {
+                // Other states - shouldn't happen, safe to ignore
             }
         }
 
@@ -927,11 +1293,22 @@ impl App {
             return;
         };
 
-        let (color, is_active) = match &post_state.blink_state {
-            PostBlinkState::Idle => (post_state.idle_color.clone(), false),
-            PostBlinkState::BlinkOn { color } => (color.clone(), true),
-            PostBlinkState::BlinkOffBuffer { .. } => (post_state.idle_color.clone(), false),
+        // Calculate current display color based on state
+        let (state_name, color) = match &post_state.blink_state {
+            PostBlinkState::Idle => ("idle", post_state.idle_color.clone()),
+            PostBlinkState::FadingIn { target_color, progress, .. } => {
+                // Interpolate from idle to target
+                ("fading_in", lerp_color(&post_state.idle_color, target_color, *progress))
+            }
+            PostBlinkState::BlinkOn { color, .. } => ("blink_on", color.clone()),
+            PostBlinkState::FadingOut { from_color, progress, .. } => {
+                // Interpolate from active to idle
+                ("fading_out", lerp_color(from_color, &post_state.idle_color, *progress))
+            }
+            PostBlinkState::BlinkOffBuffer { .. } => ("off_buffer", post_state.idle_color.clone()),
         };
+
+        tracing::trace!("update_post_output [{}]: state={} color={}", item_id, state_name, color);
 
         // Build pango markup with color
         let text = format!(
@@ -939,8 +1316,6 @@ impl App {
             color,
             post_state.label
         );
-
-        tracing::debug!("update_post_output [{}]: color={} active={} text={}", item_id, color, is_active, text);
 
         let output = ParsedOutput {
             text: Some(text),
