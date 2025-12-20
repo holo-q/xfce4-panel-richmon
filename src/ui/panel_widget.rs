@@ -12,6 +12,76 @@ use crate::output::{ParsedOutput, MenuDef, PopoverDef, PopoverElement};
 use crate::exec::CommandRunner;
 use crate::ui::{ContextMenu, PopoverController};
 
+// =============================================================================
+// Layout Constants
+// =============================================================================
+
+/// Default spacing between items (within groups) and between groups (in content_box)
+/// Used for visual consistency - both use the same value by default
+const DEFAULT_ITEM_SPACING: i32 = 6;
+
+/// Extra margin applied after workspace boundaries in multi-indicator mode
+/// This creates visual separation between sessions on different workspaces
+const WORKSPACE_BOUNDARY_MARGIN: i32 = DEFAULT_ITEM_SPACING;
+
+// =============================================================================
+// Font Size Constants
+// =============================================================================
+
+/// Panel padding subtracted from size before font calculation
+/// Accounts for panel borders/margins that reduce available space
+const FONT_PANEL_PADDING: i32 = 4;
+
+/// Conversion factor from pixels to points (px * 0.75 ≈ pt at 96 DPI)
+const FONT_PX_TO_PT: f64 = 0.75;
+
+/// Minimum font size in points (floor for readability)
+const FONT_MIN_PT: f64 = 6.0;
+
+/// Strip pango XML tags from markup text, returning just the text content.
+/// This is a simple parser that handles nested tags correctly.
+/// Used to detect empty labels where markup contains only styling (e.g., `<span foreground="..."></span>`).
+fn strip_pango_tags(markup: &str) -> String {
+    let mut result = String::with_capacity(markup.len());
+    let mut in_tag = false;
+
+    for ch in markup.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => result.push(ch),
+            _ => {}
+        }
+    }
+
+    result
+}
+
+/// Measure a label's ink overhang (how much the ink extends beyond logical bounds).
+/// Nerd Font icons often have ink_rect wider than logical_rect, causing clipping
+/// when GTK layouts based on logical bounds. Returns overhang in pixels (0 if none).
+fn measure_ink_overhang(label: &gtk::Label) -> i32 {
+    let Some(layout) = label.layout() else {
+        return 0;
+    };
+
+    let (ink_rect, logical_rect) = layout.extents();
+
+    // Convert from Pango units to pixels
+    let ink_width = ink_rect.width() / pango::SCALE;
+    let logical_width = logical_rect.width() / pango::SCALE;
+
+    // Overhang is how much ink extends beyond logical bounds
+    // Also account for ink starting before logical origin (negative x offset)
+    let ink_x = ink_rect.x() / pango::SCALE;
+    let logical_x = logical_rect.x() / pango::SCALE;
+
+    let left_overhang = (logical_x - ink_x).max(0);
+    let right_overhang = ((ink_x + ink_width) - (logical_x + logical_width)).max(0);
+
+    left_overhang + right_overhang
+}
+
 /// Main panel widget containing all display elements
 pub struct PanelWidget {
     /// Outer container (event box for click handling)
@@ -60,10 +130,14 @@ impl PanelWidget {
         let label = gtk::Label::new(Some(&state.config.label));
         label.style_context().add_class("richmon_label");
         if !state.config.use_label {
-            label.set_visible(false);
+            // Must use set_no_show_all+hide to fully remove from layout
+            // (set_visible alone still allocates space)
+            label.set_no_show_all(true);
+            label.hide();
         }
 
-        let content_box = gtk::Box::new(state.orientation, 2);
+        // Spacing between groups matches default item spacing for visual consistency
+        let content_box = gtk::Box::new(state.orientation, DEFAULT_ITEM_SPACING);
         content_box.style_context().add_class("richmon_content");
 
         let value_label = gtk::Label::new(None);
@@ -149,8 +223,8 @@ impl PanelWidget {
     /// sized to fit. Formula: (panel_px - 4) * 0.75 → pt
     #[tracing::instrument(skip(self, state))]
     pub fn apply_font_css(&self, state: &AppState) {
-        // HACK: Hardcoded size calc - see doc comment above
-        let max_pt = ((state.size - 4) as f64 * 0.75).max(6.0);
+        // Calculate max font size from panel dimensions
+        let max_pt = ((state.size - FONT_PANEL_PADDING) as f64 * FONT_PX_TO_PT).max(FONT_MIN_PT);
 
         let mut css = String::from(".richmon_value {\n");
 
@@ -181,6 +255,7 @@ impl PanelWidget {
         css.push_str("    min-width: 0;\n");
         css.push_str("    padding: 0;\n");
         css.push_str("}\n");
+
 
         tracing::info!("Applying font CSS: {}", css.replace('\n', " "));
         self.apply_css(&css);
@@ -254,7 +329,9 @@ impl PanelWidget {
             // Per-group box containers with individual item labels inside
             // GTK/Pango normalizes font metrics within a container - separate labels in the
             // same parent box render icons at consistent sizes, unlike labels in different containers
-            self.value_label.set_visible(false);
+            // Must use set_no_show_all+hide to fully remove from layout (set_visible alone still allocates space)
+            self.value_label.set_no_show_all(true);
+            self.value_label.hide();
 
             // Recreate group boxes if count changed
             if self.group_boxes.len() != state.config.groups.len() {
@@ -264,8 +341,11 @@ impl PanelWidget {
                 self.group_popovers.clear();
 
                 // Create fresh box for each group
-                for _ in 0..state.config.groups.len() {
-                    let group_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+                for group in state.config.groups.iter() {
+                    let item_spacing = group.item_spacing
+                        .map(|s| s as i32)
+                        .unwrap_or(DEFAULT_ITEM_SPACING);
+                    let group_box = gtk::Box::new(gtk::Orientation::Horizontal, item_spacing);
                     group_box.style_context().add_class("richmon_group");
                     self.content_box.pack_start(&group_box, false, false, 0);
                     group_box.show();
@@ -282,6 +362,19 @@ impl PanelWidget {
                     group_box.remove(&child);
                 }
 
+                // Track last label for ink overhang measurement at group boundary
+                let mut last_label: Option<gtk::Label> = None;
+
+                // Track previous label for ink overhang compensation WITHIN group
+                // Nerd font icons often extend beyond logical bounds - the next label
+                // needs margin_start to avoid visual overlap with the previous icon's ink
+                let mut prev_label: Option<gtk::Label> = None;
+
+                // Track workspace boundary for margin on next label
+                // When true, next label gets extra margin_start instead of inserting spacer widget
+                // Uses WORKSPACE_BOUNDARY_MARGIN constant defined at module level
+                let mut pending_workspace_gap = false;
+
                 // Create individual labels for each item in this group
                 for member_id in &group.members {
                     process_item(
@@ -293,20 +386,128 @@ impl PanelWidget {
                     );
 
                     if let Some(output) = state.item_outputs.get(member_id) {
-                        if let Some(ref text) = output.text {
+                        // Multi-indicator mode: each entry in texts becomes its own label
+                        // This avoids ink_rect overlap issues with Nerd Font icons
+                        // Empty strings mark workspace boundaries (add margin to next label)
+                        if !output.texts.is_empty() {
+                            for text in &output.texts {
+                                if text.is_empty() {
+                                    // Workspace boundary marker - next label gets extra margin
+                                    // Don't insert spacer widget (box spacing applies on both sides)
+                                    pending_workspace_gap = true;
+                                    continue;
+                                }
+
+                                let stripped = strip_pango_tags(text);
+                                let trimmed = stripped.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+
+                                let label = gtk::Label::new(None);
+                                label.style_context().add_class("richmon_value");
+                                label.set_use_markup(true);
+                                label.set_markup(text);
+
+                                // Compute margin_start from previous label's ink overhang + workspace gap
+                                // Nerd font icons often extend beyond logical bounds - this compensates
+                                let mut margin_start = prev_label
+                                    .as_ref()
+                                    .map(|l| measure_ink_overhang(l))
+                                    .unwrap_or(0);
+                                if pending_workspace_gap {
+                                    margin_start += WORKSPACE_BOUNDARY_MARGIN;
+                                    pending_workspace_gap = false;
+                                }
+                                if margin_start > 0 {
+                                    label.set_margin_start(margin_start);
+                                }
+
+                                group_box.pack_start(&label, false, false, 0);
+                                label.show();
+                                prev_label = Some(label.clone());
+                                last_label = Some(label);
+                            }
+                        } else if let Some(ref text) = output.text {
+                            // Single-indicator mode (legacy): one label from text field
+                            // Skip empty/whitespace text - don't create labels that waste space
+                            // Post sources wrap labels in <span foreground="...">content</span>
+                            //
+                            // IMPORTANT: pango::parse_markup and gtk::Label::text() both have
+                            // bugs/issues where they return garbage bytes for empty spans.
+                            // Strip XML tags manually to check actual text content.
+                            let stripped = strip_pango_tags(text);
+                            let trimmed = stripped.trim();
+                            tracing::debug!(
+                                member = %member_id,
+                                input_bytes = ?text.as_bytes(),
+                                stripped_bytes = ?stripped.as_bytes(),
+                                trimmed_len = trimmed.len(),
+                                "strip markup"
+                            );
+                            if trimmed.is_empty() {
+                                tracing::warn!(member = %member_id, raw = %text, "Skipping empty label - markup has no text");
+                                continue;
+                            }
+                            tracing::debug!(
+                                member = %member_id,
+                                raw = %text,
+                                trimmed_len = trimmed.len(),
+                                "Creating label with text"
+                            );
                             let label = gtk::Label::new(None);
                             label.style_context().add_class("richmon_value");
                             label.set_use_markup(true);
                             label.set_markup(text);
+
+                            // Compute margin_start from previous label's ink overhang
+                            // Nerd font icons often extend beyond logical bounds - this compensates
+                            let margin_start = prev_label
+                                .as_ref()
+                                .map(|l| measure_ink_overhang(l))
+                                .unwrap_or(0);
+                            if margin_start > 0 {
+                                label.set_margin_start(margin_start);
+                            }
+
                             group_box.pack_start(&label, false, false, 0);
                             label.show();
+                            prev_label = Some(label.clone());
+                            last_label = Some(label);
                         }
                     }
                 }
 
-                // Set group spacing via margin on the group box
-                group_box.set_margin_end(group.spacing as i32);
+                // Measure ink overhang of last label - nerd font icons often extend
+                // beyond their logical bounds, causing visual overlap at group boundaries
+                let ink_overhang = last_label
+                    .as_ref()
+                    .map(|l| measure_ink_overhang(l))
+                    .unwrap_or(0);
+
+                // Add ink_overhang to margin_end to prevent visual overlap at group boundaries
+                // Nerd font icons often render beyond their logical bounds - this compensates
+                // Also add any explicit group.spacing for extra visual separation
+                let margin_end = ink_overhang + group.spacing as i32;
+                if margin_end > 0 {
+                    group_box.set_margin_end(margin_end);
+                }
+
+                tracing::debug!(
+                    group_idx,
+                    ink_overhang,
+                    group_spacing = group.spacing,
+                    margin_end,
+                    "Group rendered with ink overhang compensation"
+                );
+
+                // Force layout recalculation after dynamic label changes
+                // Without this, the container may not resize to fit new content
+                group_box.queue_resize();
             }
+
+            // Also resize the content box to propagate layout changes up
+            self.content_box.queue_resize();
 
             tracing::info!(
                 "Rendered {} groups with per-group box containers",
@@ -317,9 +518,12 @@ impl PanelWidget {
             // No groups defined - render all items in config order (legacy behavior)
             // Hide group boxes, use single value_label
             for group_box in &self.group_boxes {
-                group_box.set_visible(false);
+                group_box.set_no_show_all(true);
+                group_box.hide();
             }
-            self.value_label.set_visible(true);
+            // Re-enable value_label (may have been hidden with set_no_show_all)
+            self.value_label.set_no_show_all(false);
+            self.value_label.show();
 
             let mut combined_text = String::new();
             for item in &state.config.items {

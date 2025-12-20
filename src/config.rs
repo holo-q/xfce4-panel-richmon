@@ -172,6 +172,10 @@ pub struct GroupDef {
     #[serde(default = "default_group_spacing")]
     pub spacing: u32,
 
+    /// Pixels of space between items within this group
+    #[serde(default)]
+    pub item_spacing: Option<u32>,
+
     /// Display order (lower = earlier). Groups without order sort after ordered groups.
     pub order: Option<u32>,
 
@@ -453,6 +457,9 @@ pub struct Group {
     /// Pixels of space after this group (before next group)
     pub spacing: u32,
 
+    /// Pixels of space between items within this group (None = default 6px)
+    pub item_spacing: Option<u32>,
+
     /// Display order (lower = earlier). None sorts after numbered groups.
     pub order: Option<u32>,
 
@@ -509,6 +516,7 @@ impl Config {
                 id: name.clone(),
                 members: def.members.clone(),
                 spacing: def.spacing,
+                item_spacing: def.item_spacing,
                 order: def.order,
             })
             .collect();
@@ -752,6 +760,7 @@ impl From<LegacyConfig> for Config {
                 id: g.id,
                 members: g.members,
                 spacing: g.spacing,
+                item_spacing: None,  // Legacy format doesn't have item_spacing
                 order: None,  // Legacy format doesn't have explicit ordering
             }).collect(),
             use_label: legacy.use_label,

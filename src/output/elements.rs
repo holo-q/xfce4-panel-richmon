@@ -5,6 +5,10 @@
 pub struct ParsedOutput {
     /// Text to display (supports Pango markup)
     pub text: Option<String>,
+    /// Multiple text items for multi-indicator mode (e.g., manifest-based posts)
+    /// Each entry becomes its own label widget, avoiding ink_rect overlap issues
+    /// that occur when multiple icons are concatenated into a single label
+    pub texts: Vec<String>,
     /// Image file path
     pub image: Option<String>,
     /// Icon name from theme

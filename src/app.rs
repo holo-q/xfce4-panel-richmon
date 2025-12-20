@@ -393,6 +393,9 @@ impl App {
         plugin.container.add(widget.container());
         plugin.add_action_widget(widget.container());
 
+        // Enable widget tree introspection (query with: gtk-introspect richmon)
+        gtk_introspection::enable(widget.container());
+
         // Show configure in menu
         plugin.menu_show_configure();
         plugin.menu_show_about();
@@ -861,6 +864,13 @@ impl App {
         // Set up Post monitor Unix sockets and initialize states
         for item in &items {
             if let DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms, fade_in_ms, fade_out_ms, fade_steps, allow_caller_timing } = &item.source {
+                tracing::info!(
+                    item_id = %item.id,
+                    label = %label,
+                    label_bytes = ?label.as_bytes(),
+                    label_len = label.len(),
+                    "Post monitor init"
+                );
                 let socket_path = format!("/tmp/richmon-post-{}.sock", channel);
 
                 // Initialize PostState
@@ -1100,19 +1110,54 @@ impl App {
             let mut state = self.state.borrow_mut();
             state.instance_config = instance_config;
             state.config = new_config;
-            // Clear outputs - they'll be refreshed by RestartTimers
+            // Clear outputs - they'll be refreshed below for post monitors
             state.item_outputs.clear();
             state.item_errors.clear();
-            state.post_states.clear();
+            // NOTE: Don't clear post_states here - they hold socket connections
+            // Only clear when restarting timers (which recreates them)
         }
 
         // If monitor count changed, restart timers to create new sockets/watchers
         // Otherwise just re-render (timer restart is handled at top level with Rc access)
         if monitors_changed {
             tracing::info!("Monitor count changed - triggering timer restart");
+            // Clear post_states only when restarting (they'll be recreated)
+            self.state.borrow_mut().post_states.clear();
             self.tx.send(AppEvent::RestartTimers).ok();
         } else {
-            // Just visual changes - re-render without restart
+            // Visual changes only - update post_state labels from new config
+            // Keep existing states (socket connections, blink state, etc.)
+            // Collect updates first, then apply (avoids borrow conflicts)
+            let updates: Vec<_> = {
+                let state = self.state.borrow();
+                state.config.items.iter()
+                    .filter_map(|item| {
+                        if let crate::config::DataSource::Post { label, idle_color, .. } = &item.source {
+                            Some((item.id.clone(), label.clone(), idle_color.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            {
+                let mut state = self.state.borrow_mut();
+                for (id, label, idle_color) in updates {
+                    if let Some(post_state) = state.post_states.get_mut(&id) {
+                        post_state.label = label;
+                        post_state.idle_color = idle_color.clone();
+                        post_state.default_color = idle_color;
+                    }
+                }
+            }
+
+            // Regenerate outputs for all post monitors from their current state
+            // (item_outputs was cleared above, need to repopulate before render)
+            let post_ids: Vec<_> = self.state.borrow().post_states.keys().cloned().collect();
+            for id in post_ids {
+                self.update_post_output(&id);
+            }
+
             self.widget.render_all(&self.state.borrow());
             tracing::info!("monitors.toml reload complete (visual only)");
         }
@@ -1499,11 +1544,12 @@ impl App {
             return;
         };
 
-        // Multi-indicator mode: render each sub-indicator with its color
+        // Multi-indicator mode: each sub-indicator becomes its own label widget
         // Provider sends full state snapshot via manifest, we display it as-is
-        // Indicators are grouped by workspace with visual spacing between groups
+        // Using separate labels avoids ink_rect overlap issues with Nerd Font icons
+        // (logical_rect is narrower than ink_rect, causing overlap when concatenated)
         if !post_state.sub_indicators.is_empty() {
-            let mut spans = Vec::new();
+            let mut texts = Vec::new();
 
             // Collect indicators with workspace info for sorting
             let mut indicators: Vec<_> = post_state.sub_indicators.values().collect();
@@ -1522,34 +1568,34 @@ impl App {
             let mut prev_workspace: Option<i32> = None;
 
             for sub in indicators {
-                // Add spacing between workspace groups (thin space U+2009)
+                // Add empty marker for workspace boundary (rendered as spacing in panel_widget)
                 if let Some(prev) = prev_workspace {
                     if sub.workspace.map(|w| w != prev).unwrap_or(true) {
-                        // Workspace changed - insert visual separator
-                        // Using hair space (U+200A) for subtle separation
-                        spans.push(" ".to_string());
+                        // Workspace changed - insert boundary marker
+                        // Empty string signals panel_widget to add extra spacing
+                        texts.push(String::new());
                     }
                 }
                 prev_workspace = sub.workspace.or(prev_workspace);
 
-                // Each indicator shows the base label with its current color
+                // Each indicator becomes its own label with its current color
                 // Color comes from manifest - provider controls what's active
-                spans.push(format!(
+                texts.push(format!(
                     "<span foreground=\"{}\">{}</span>",
                     sub.color,
                     post_state.label
                 ));
             }
 
-            let text = spans.join("");
             tracing::trace!(
-                "update_post_output [{}]: multi-indicator mode ({} indicators)",
+                "update_post_output [{}]: multi-indicator mode ({} indicators, {} texts)",
                 item_id,
-                post_state.sub_indicators.len()
+                post_state.sub_indicators.len(),
+                texts.len()
             );
 
             let output = ParsedOutput {
-                text: Some(text),
+                texts,
                 icon: post_state.icon.clone(),
                 ..Default::default()
             };
