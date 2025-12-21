@@ -193,7 +193,37 @@ impl Manifest {
     }
 }
 
-/// Parsed signal payload - either legacy single-color or manifest
+/// Indicator event from babel - incremental updates
+/// Format: {"type":"Set","id":"k5","color":"#f0c040","workspace":4}
+#[derive(Debug, Clone)]
+pub enum IndicatorEvent {
+    Set { id: String, color: String, workspace: u32 },
+    Remove { id: String },
+    Clear,
+}
+
+impl IndicatorEvent {
+    /// Parse JSON indicator event
+    pub fn parse(data: &str) -> Option<Self> {
+        let json: serde_json::Value = serde_json::from_str(data).ok()?;
+        let obj = json.as_object()?;
+
+        match obj.get("type")?.as_str()? {
+            "Set" => Some(IndicatorEvent::Set {
+                id: obj.get("id")?.as_str()?.to_string(),
+                color: obj.get("color")?.as_str()?.to_string(),
+                workspace: obj.get("workspace")?.as_u64()? as u32,
+            }),
+            "Remove" => Some(IndicatorEvent::Remove {
+                id: obj.get("id")?.as_str()?.to_string(),
+            }),
+            "Clear" => Some(IndicatorEvent::Clear),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed signal payload - legacy, manifest, or indicator event
 #[derive(Debug)]
 pub enum SignalPayload {
     /// Legacy: single color with optional overrides
@@ -201,14 +231,20 @@ pub enum SignalPayload {
         color: Option<String>,
         overrides: SignalOverrides,
     },
-    /// Manifest: multiple indicators with per-indicator state
+    /// Manifest: multiple indicators with per-indicator state (full state)
     Manifest(Manifest),
+    /// Indicator event: incremental update from babel
+    Event(IndicatorEvent),
 }
 
 impl SignalPayload {
     /// Parse signal data - auto-detects format
     pub fn parse(data: &str) -> Self {
-        // Try manifest first (JSON)
+        // Try indicator event first (has "type" field)
+        if let Some(event) = IndicatorEvent::parse(data) {
+            return SignalPayload::Event(event);
+        }
+        // Try manifest (JSON object without "type")
         if let Some(manifest) = Manifest::parse(data) {
             return SignalPayload::Manifest(manifest);
         }
@@ -347,6 +383,7 @@ impl App {
                     post: HashMap::new(),
                     command: HashMap::new(),
                     file: HashMap::new(),
+                    lane: HashMap::new(),
                     group: HashMap::new(),
                 }
             });
@@ -946,6 +983,7 @@ impl App {
                                     match &payload {
                                         SignalPayload::Single { color, .. } => format!("single: {:?}", color),
                                         SignalPayload::Manifest(m) => format!("manifest: {} indicators", m.indicators.len()),
+                                        SignalPayload::Event(e) => format!("event: {:?}", e),
                                     }
                                 );
 
@@ -1215,7 +1253,69 @@ impl App {
             SignalPayload::Manifest(manifest) => {
                 self.handle_post_signal_manifest(item_id, manifest);
             }
+            SignalPayload::Event(event) => {
+                self.handle_post_signal_event(item_id, event);
+            }
         }
+    }
+
+    /// Handle indicator event - incremental update (Set/Remove/Clear)
+    /// Unlike manifest, events are deltas that accumulate in sub_indicators
+    fn handle_post_signal_event(&mut self, item_id: &str, event: IndicatorEvent) {
+        let mut state = self.state.borrow_mut();
+        let Some(post_state) = state.post_states.get_mut(item_id) else {
+            tracing::warn!("Post event for unknown item: {}", item_id);
+            return;
+        };
+
+        match event {
+            IndicatorEvent::Set { id, color, workspace } => {
+                tracing::debug!("Event::Set {{ {}, {}, ws:{} }}", id, color, workspace);
+                // Update or insert sub-indicator
+                let sub = post_state.sub_indicators.entry(id.clone()).or_insert_with(|| {
+                    SubIndicator {
+                        id: id.clone(),
+                        blink_state: PostBlinkState::Idle,
+                        color: color.clone(),
+                        fade_in_ms: None,
+                        fade_out_ms: None,
+                        blink_on_ms: None,
+                        workspace: Some(workspace as i32),
+                        timer_id: None,
+                    }
+                });
+                sub.color = color.clone();
+                sub.workspace = Some(workspace as i32);
+                // Set to BLINK_ON to show the indicator
+                sub.blink_state = PostBlinkState::BlinkOn {
+                    color,
+                    effective_fade_out_ms: post_state.fade_out_ms,
+                };
+            }
+            IndicatorEvent::Remove { id } => {
+                tracing::debug!("Event::Remove {{ {} }}", id);
+                // Cancel timer if running and remove indicator
+                if let Some(mut sub) = post_state.sub_indicators.remove(&id) {
+                    if let Some(timer_id) = sub.timer_id.take() {
+                        timer_id.remove();
+                    }
+                }
+            }
+            IndicatorEvent::Clear => {
+                tracing::debug!("Event::Clear");
+                // Cancel all timers and clear indicators
+                for (_, mut sub) in post_state.sub_indicators.drain() {
+                    if let Some(timer_id) = sub.timer_id.take() {
+                        timer_id.remove();
+                    }
+                }
+            }
+        }
+
+        // Update output and trigger redraw
+        drop(state);
+        self.update_post_output(item_id);
+        self.widget.render_all(&self.state.borrow());
     }
 
     /// Handle manifest payload - update sub-indicators to match provider state
@@ -1587,7 +1687,7 @@ impl App {
                 ));
             }
 
-            tracing::trace!(
+            tracing::debug!(
                 "update_post_output [{}]: multi-indicator mode ({} indicators, {} texts)",
                 item_id,
                 post_state.sub_indicators.len(),

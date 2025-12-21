@@ -390,6 +390,11 @@ impl PanelWidget {
                         // This avoids ink_rect overlap issues with Nerd Font icons
                         // Empty strings mark workspace boundaries (add margin to next label)
                         if !output.texts.is_empty() {
+                            tracing::debug!(
+                                member = %member_id,
+                                texts_count = output.texts.len(),
+                                "Multi-indicator mode: rendering texts"
+                            );
                             for text in &output.texts {
                                 if text.is_empty() {
                                     // Workspace boundary marker - next label gets extra margin
@@ -425,6 +430,11 @@ impl PanelWidget {
 
                                 group_box.pack_start(&label, false, false, 0);
                                 label.show();
+                                tracing::debug!(
+                                    member = %member_id,
+                                    text = %text,
+                                    "Created multi-indicator label"
+                                );
                                 prev_label = Some(label.clone());
                                 last_label = Some(label);
                             }
