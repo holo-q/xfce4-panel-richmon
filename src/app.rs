@@ -128,6 +128,8 @@ pub struct SubIndicator {
     pub blink_on_ms: Option<u32>,
     /// XFCE workspace number for grouping indicators with visual spacing
     pub workspace: Option<i32>,
+    /// X position on screen for left-to-right sorting within workspace
+    pub x_pos: Option<i32>,
     /// Active timer for this indicator
     pub timer_id: Option<glib::SourceId>,
 }
@@ -197,7 +199,7 @@ impl Manifest {
 /// Format: {"type":"Set","id":"k5","color":"#f0c040","workspace":4}
 #[derive(Debug, Clone)]
 pub enum IndicatorEvent {
-    Set { id: String, color: String, workspace: u32 },
+    Set { id: String, color: String, workspace: u32, x_pos: Option<i32> },
     Remove { id: String },
     Clear,
 }
@@ -213,6 +215,7 @@ impl IndicatorEvent {
                 id: obj.get("id")?.as_str()?.to_string(),
                 color: obj.get("color")?.as_str()?.to_string(),
                 workspace: obj.get("workspace")?.as_u64()? as u32,
+                x_pos: obj.get("x_pos").and_then(|v| v.as_i64()).map(|x| x as i32),
             }),
             "Remove" => Some(IndicatorEvent::Remove {
                 id: obj.get("id")?.as_str()?.to_string(),
@@ -1269,8 +1272,8 @@ impl App {
         };
 
         match event {
-            IndicatorEvent::Set { id, color, workspace } => {
-                tracing::debug!("Event::Set {{ {}, {}, ws:{} }}", id, color, workspace);
+            IndicatorEvent::Set { id, color, workspace, x_pos } => {
+                tracing::debug!("Event::Set {{ {}, {}, ws:{}, x:{:?} }}", id, color, workspace, x_pos);
                 // Update or insert sub-indicator
                 let sub = post_state.sub_indicators.entry(id.clone()).or_insert_with(|| {
                     SubIndicator {
@@ -1281,11 +1284,13 @@ impl App {
                         fade_out_ms: None,
                         blink_on_ms: None,
                         workspace: Some(workspace as i32),
+                        x_pos,
                         timer_id: None,
                     }
                 });
                 sub.color = color.clone();
                 sub.workspace = Some(workspace as i32);
+                sub.x_pos = x_pos;
                 // Set to BLINK_ON to show the indicator
                 sub.blink_state = PostBlinkState::BlinkOn {
                     color,
@@ -1361,6 +1366,7 @@ impl App {
                     fade_out_ms: entry.fade_out_ms,
                     blink_on_ms: entry.blink_on_ms,
                     workspace: entry.workspace,
+                    x_pos: None, // Manifest mode doesn't provide x_pos
                     timer_id: None,
                 };
                 post_state.sub_indicators.insert(sub_id.clone(), sub);
@@ -1654,15 +1660,36 @@ impl App {
             // Collect indicators with workspace info for sorting
             let mut indicators: Vec<_> = post_state.sub_indicators.values().collect();
 
-            // Sort by workspace first (None workspaces at end), then by ID
+            // Sort by workspace first (None workspaces at end), then by x_pos, then by numeric ID
+            // IDs are like "k5", "k10" - extract numeric part for fallback ordering
+            let extract_num = |id: &str| -> u64 {
+                id.trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .parse()
+                    .unwrap_or(0)
+            };
             indicators.sort_by(|a, b| {
-                match (a.workspace, b.workspace) {
-                    (Some(wa), Some(wb)) => wa.cmp(&wb).then_with(|| a.id.cmp(&b.id)),
+                // First sort by workspace
+                let ws_cmp = match (a.workspace, b.workspace) {
+                    (Some(wa), Some(wb)) => wa.cmp(&wb),
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => a.id.cmp(&b.id),
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                if ws_cmp != std::cmp::Ordering::Equal {
+                    return ws_cmp;
+                }
+                // Within workspace, sort by x_pos if available, fallback to numeric ID
+                match (a.x_pos, b.x_pos) {
+                    (Some(xa), Some(xb)) => xa.cmp(&xb),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => extract_num(&a.id).cmp(&extract_num(&b.id)),
                 }
             });
+
+            // Log sorted order for debugging
+            let order: Vec<_> = indicators.iter().map(|i| format!("{}:ws{}:x{:?}", i.id, i.workspace.unwrap_or(-1), i.x_pos)).collect();
+            tracing::debug!("Indicator order: {:?}", order);
 
             // Track previous workspace to insert spacing between groups
             let mut prev_workspace: Option<i32> = None;
