@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::app::AppState;
-use crate::output::{ParsedOutput, MenuDef, PopoverDef, PopoverElement};
+use crate::output::{ParsedOutput, MenuDef, MenuTrigger, PopoverDef, PopoverElement};
 use crate::exec::CommandRunner;
 use crate::ui::{ContextMenu, PopoverController};
 
@@ -256,6 +256,26 @@ impl PanelWidget {
         css.push_str("    padding: 0;\n");
         css.push_str("}\n");
 
+        // Button styling for left-trigger menus (richspace-style clickable buttons)
+        // Applied when menu has trigger="left" - makes the widget look like a clickable button
+        css.push_str(r#"
+.richmon_button {
+    padding: 2px 6px;
+    margin: 1px 2px;
+    border-radius: 4px;
+    background: transparent;
+    transition: all 60ms ease;
+}
+
+.richmon_button:hover {
+    background: rgba(255, 255, 255, 0.1);
+    transition: none;
+}
+
+.richmon_button:active {
+    background: alpha(@theme_selected_bg_color, 0.3);
+}
+"#);
 
         tracing::info!("Applying font CSS: {}", css.replace('\n', " "));
         self.apply_css(&css);
@@ -386,10 +406,68 @@ impl PanelWidget {
                     );
 
                     if let Some(output) = state.item_outputs.get(member_id) {
-                        // Multi-indicator mode: each entry in texts becomes its own label
-                        // This avoids ink_rect overlap issues with Nerd Font icons
-                        // Empty strings mark workspace boundaries (add margin to next label)
-                        if !output.texts.is_empty() {
+                        // Cairo dot mode: use DrawingArea with shared rendering when any dot has
+                        // ring_intensity > 0 or has_outline. Provides visual effects not possible with Pango.
+                        let use_cairo = !output.cairo_dots.is_empty() &&
+                            output.cairo_dots.iter().any(|d| d.ring_intensity > 0.01 || d.has_outline);
+
+                        if use_cairo {
+                            tracing::debug!(
+                                member = %member_id,
+                                dots_count = output.cairo_dots.len(),
+                                "Cairo dot mode: rendering with DrawingArea"
+                            );
+
+                            // Create DrawingArea for all dots in this output
+                            let dots = output.cairo_dots.clone();
+                            let drawing_area = gtk::DrawingArea::new();
+
+                            // Calculate size: 8px per dot + spacing + margins for rings
+                            let dot_radius = 4.0;
+                            let dot_spacing = 10.0;
+                            let dot_count = dots.len() as i32;
+                            let width = ((dot_count as f64) * dot_spacing + 8.0) as i32;
+                            let height = 16;
+                            drawing_area.set_size_request(width, height);
+
+                            drawing_area.connect_draw(move |widget, ctx| {
+                                let height = widget.allocated_height() as f64;
+                                let center_y = height / 2.0;
+
+                                // Track previous workspace for spacing
+                                let mut prev_workspace: Option<i32> = None;
+                                let mut x = dot_spacing / 2.0 + 4.0; // Start with margin
+
+                                for dot in &dots {
+                                    // Add extra space at workspace boundaries
+                                    if let Some(prev) = prev_workspace {
+                                        if dot.workspace.map(|w| w != prev).unwrap_or(false) {
+                                            x += 6.0; // Workspace gap
+                                        }
+                                    }
+                                    prev_workspace = dot.workspace.or(prev_workspace);
+
+                                    // Use shared rendering from claude-babel
+                                    let style = spaceship_std::visual::DotStyle {
+                                        color: spaceship_std::visual::Rgb::from_hex(&dot.color),
+                                        ring_intensity: dot.ring_intensity,
+                                        scale: dot.scale,
+                                        ..Default::default()
+                                    };
+                                    claude_babel::render::render_dot(ctx, x, center_y, dot_radius, &style);
+
+                                    x += dot_spacing;
+                                }
+
+                                glib::Propagation::Proceed
+                            });
+
+                            group_box.pack_start(&drawing_area, false, false, 0);
+                            drawing_area.show();
+                        } else if !output.texts.is_empty() {
+                            // Multi-indicator mode: each entry in texts becomes its own label
+                            // This avoids ink_rect overlap issues with Nerd Font icons
+                            // Empty strings mark workspace boundaries (add margin to next label)
                             tracing::debug!(
                                 member = %member_id,
                                 texts_count = output.texts.len(),
@@ -480,8 +558,90 @@ impl PanelWidget {
                                 label.set_margin_start(margin_start);
                             }
 
-                            group_box.pack_start(&label, false, false, 0);
-                            label.show();
+                            // Check if this item has a menu or click command
+                            let item_menu = output.menu.clone();
+                            let item_click = output.txtclick_cmd.clone()
+                                .or_else(|| output.click_cmd.clone())
+                                .or_else(|| output.iconclick_cmd.clone());
+
+                            // For items with left-trigger menus, use actual gtk::Button
+                            // This provides proper button styling and click behavior
+                            let is_left_trigger = item_menu.as_ref()
+                                .map(|m| m.trigger == MenuTrigger::Left)
+                                .unwrap_or(false);
+
+                            if is_left_trigger {
+                                // Create actual button widget (like richspace workspace buttons)
+                                let button = gtk::Button::new();
+                                button.set_relief(gtk::ReliefStyle::None);
+                                button.style_context().add_class("richmon_button");
+                                button.add(&label);
+
+                                // Left-click opens menu
+                                let menu_for_click = item_menu.clone();
+                                button.connect_clicked(move |btn| {
+                                    if let Some(ref menu) = menu_for_click {
+                                        let gtk_menu = ContextMenu::build(menu, btn.upcast_ref());
+                                        gtk_menu.popup_at_widget(
+                                            btn,
+                                            gdk::Gravity::SouthWest,
+                                            gdk::Gravity::NorthWest,
+                                            None,
+                                        );
+                                    }
+                                });
+
+                                // Right-click runs command (if any)
+                                if let Some(cmd) = item_click.clone() {
+                                    button.connect_button_press_event(move |_, event| {
+                                        if event.button() == 3 {
+                                            CommandRunner::spawn_click(&cmd);
+                                            return glib::Propagation::Stop;
+                                        }
+                                        glib::Propagation::Proceed
+                                    });
+                                }
+
+                                group_box.pack_start(&button, false, false, 0);
+                                button.show_all();
+                                tracing::debug!(
+                                    member = %member_id,
+                                    "Created button widget with left-trigger menu"
+                                );
+                            } else if item_menu.is_some() || item_click.is_some() {
+                                // Right-trigger menu or click-only: use EventBox wrapper
+                                let item_event_box = gtk::EventBox::new();
+                                item_event_box.add(&label);
+
+                                let menu_for_handler = item_menu.clone();
+                                let click_for_handler = item_click.clone();
+                                item_event_box.connect_button_press_event(move |widget, event| {
+                                    match event.button() {
+                                        1 => {
+                                            // Left click runs command
+                                            if let Some(ref cmd) = click_for_handler {
+                                                CommandRunner::spawn_click(cmd);
+                                            }
+                                        }
+                                        3 => {
+                                            // Right click shows menu
+                                            if let Some(ref menu) = menu_for_handler {
+                                                let gtk_menu = ContextMenu::build(menu, widget.upcast_ref());
+                                                ContextMenu::popup(&gtk_menu, event);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    glib::Propagation::Stop
+                                });
+
+                                group_box.pack_start(&item_event_box, false, false, 0);
+                                item_event_box.show_all();
+                            } else {
+                                // No menu/click - pack label directly
+                                group_box.pack_start(&label, false, false, 0);
+                                label.show();
+                            }
                             prev_label = Some(label.clone());
                             last_label = Some(label);
                         }
@@ -645,6 +805,18 @@ impl PanelWidget {
                 window.set_cursor(gdk::Cursor::from_name(&window.display(), "pointer").as_ref());
             }
         }
+
+        // Add button styling for left-trigger menus (richspace-style clickable buttons)
+        let ctx = self.event_box.style_context();
+        if let Some(ref menu) = *self.menu_def.borrow() {
+            if menu.trigger == MenuTrigger::Left {
+                ctx.add_class("richmon_button");
+            } else {
+                ctx.remove_class("richmon_button");
+            }
+        } else {
+            ctx.remove_class("richmon_button");
+        }
     }
 
     /// Render single parsed output (legacy compatibility)
@@ -724,7 +896,10 @@ impl PanelWidget {
 
     /// Set up click event handler
     ///
-    /// Handles both left-click (command execution) and right-click (context menu).
+    /// Handles click events based on menu trigger configuration:
+    /// - trigger="right" (default): left-click runs command, right-click shows menu
+    /// - trigger="left": left-click shows menu, right-click runs command
+    ///
     /// Uses Rc<RefCell<>> for interior mutability since GTK callbacks can't capture mut refs.
     #[tracing::instrument(skip_all)]
     fn setup_click_handler(
@@ -732,21 +907,43 @@ impl PanelWidget {
         click_cmd: Rc<RefCell<Option<String>>>,
         menu_def: Rc<RefCell<Option<MenuDef>>>,
     ) {
-        let widget_clone = self.event_box.clone();
+        use crate::output::MenuTrigger;
 
         self.event_box.connect_button_press_event(move |widget, event| {
+            let menu_opt = menu_def.borrow();
+            let menu_trigger = menu_opt.as_ref()
+                .map(|m| m.trigger.clone())
+                .unwrap_or(MenuTrigger::Right);
+
             match event.button() {
                 1 => {
-                    // Left click - execute txtclick/click/iconclick command
-                    if let Some(ref cmd) = *click_cmd.borrow() {
-                        CommandRunner::spawn_click(cmd);
+                    // Left click
+                    if menu_trigger == MenuTrigger::Left {
+                        // Left-trigger menu: show menu on left click
+                        if let Some(ref menu) = *menu_opt {
+                            let gtk_menu = ContextMenu::build(menu, widget.upcast_ref());
+                            ContextMenu::popup(&gtk_menu, event);
+                        }
+                    } else {
+                        // Right-trigger menu: run command on left click
+                        if let Some(ref cmd) = *click_cmd.borrow() {
+                            CommandRunner::spawn_click(cmd);
+                        }
                     }
                 }
                 3 => {
-                    // Right click - show context menu if defined
-                    if let Some(ref menu) = *menu_def.borrow() {
-                        let gtk_menu = ContextMenu::build(menu, widget.upcast_ref());
-                        ContextMenu::popup(&gtk_menu, event);
+                    // Right click
+                    if menu_trigger == MenuTrigger::Left {
+                        // Left-trigger menu: run command on right click (if any)
+                        if let Some(ref cmd) = *click_cmd.borrow() {
+                            CommandRunner::spawn_click(cmd);
+                        }
+                    } else {
+                        // Right-trigger menu: show menu on right click
+                        if let Some(ref menu) = *menu_opt {
+                            let gtk_menu = ContextMenu::build(menu, widget.upcast_ref());
+                            ContextMenu::popup(&gtk_menu, event);
+                        }
                     }
                 }
                 _ => {}

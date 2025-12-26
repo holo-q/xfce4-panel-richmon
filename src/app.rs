@@ -130,6 +130,12 @@ pub struct SubIndicator {
     pub workspace: Option<i32>,
     /// X position on screen for left-to-right sorting within workspace
     pub x_pos: Option<i32>,
+    /// Ring glow intensity (0.0-1.0) - animated aura during token output
+    pub ring_intensity: f64,
+    /// Whether to show outline border (e.g., for question state)
+    pub has_outline: bool,
+    /// Size multiplier (1.0 = default)
+    pub scale: f64,
     /// Active timer for this indicator
     pub timer_id: Option<glib::SourceId>,
 }
@@ -196,10 +202,21 @@ impl Manifest {
 }
 
 /// Indicator event from babel - incremental updates
-/// Format: {"type":"Set","id":"k5","color":"#f0c040","workspace":4}
+/// Format: {"type":"Set","id":"k5","color":"#f0c040","workspace":4,"ring_intensity":0.5}
 #[derive(Debug, Clone)]
 pub enum IndicatorEvent {
-    Set { id: String, color: String, workspace: u32, x_pos: Option<i32> },
+    Set {
+        id: String,
+        color: String,
+        workspace: u32,
+        x_pos: Option<i32>,
+        /// Ring glow intensity (0.0-1.0) - animated aura during token output
+        ring_intensity: f64,
+        /// Whether to show outline border (e.g., for question state)
+        has_outline: bool,
+        /// Size multiplier (1.0 = default)
+        scale: f64,
+    },
     Remove { id: String },
     Clear,
 }
@@ -216,6 +233,9 @@ impl IndicatorEvent {
                 color: obj.get("color")?.as_str()?.to_string(),
                 workspace: obj.get("workspace")?.as_u64()? as u32,
                 x_pos: obj.get("x_pos").and_then(|v| v.as_i64()).map(|x| x as i32),
+                ring_intensity: obj.get("ring_intensity").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                has_outline: obj.get("has_outline").and_then(|v| v.as_bool()).unwrap_or(false),
+                scale: obj.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0),
             }),
             "Remove" => Some(IndicatorEvent::Remove {
                 id: obj.get("id")?.as_str()?.to_string(),
@@ -1272,8 +1292,8 @@ impl App {
         };
 
         match event {
-            IndicatorEvent::Set { id, color, workspace, x_pos } => {
-                tracing::debug!("Event::Set {{ {}, {}, ws:{}, x:{:?} }}", id, color, workspace, x_pos);
+            IndicatorEvent::Set { id, color, workspace, x_pos, ring_intensity, has_outline, scale } => {
+                tracing::debug!("Event::Set {{ {}, {}, ws:{}, x:{:?}, ring:{:.2} }}", id, color, workspace, x_pos, ring_intensity);
                 // Update or insert sub-indicator
                 let sub = post_state.sub_indicators.entry(id.clone()).or_insert_with(|| {
                     SubIndicator {
@@ -1285,12 +1305,18 @@ impl App {
                         blink_on_ms: None,
                         workspace: Some(workspace as i32),
                         x_pos,
+                        ring_intensity,
+                        has_outline,
+                        scale,
                         timer_id: None,
                     }
                 });
                 sub.color = color.clone();
                 sub.workspace = Some(workspace as i32);
                 sub.x_pos = x_pos;
+                sub.ring_intensity = ring_intensity;
+                sub.has_outline = has_outline;
+                sub.scale = scale;
                 // Set to BLINK_ON to show the indicator
                 sub.blink_state = PostBlinkState::BlinkOn {
                     color,
@@ -1367,6 +1393,9 @@ impl App {
                     blink_on_ms: entry.blink_on_ms,
                     workspace: entry.workspace,
                     x_pos: None, // Manifest mode doesn't provide x_pos
+                    ring_intensity: 0.0,
+                    has_outline: false,
+                    scale: 1.0,
                     timer_id: None,
                 };
                 post_state.sub_indicators.insert(sub_id.clone(), sub);
@@ -1694,7 +1723,11 @@ impl App {
             // Track previous workspace to insert spacing between groups
             let mut prev_workspace: Option<i32> = None;
 
-            for sub in indicators {
+            // Build both texts (Pango) and cairo_dots for rendering
+            // Cairo dots are used when any indicator has ring_intensity > 0 or has_outline
+            let mut cairo_dots = Vec::new();
+
+            for sub in &indicators {
                 // Add empty marker for workspace boundary (rendered as spacing in panel_widget)
                 if let Some(prev) = prev_workspace {
                     if sub.workspace.map(|w| w != prev).unwrap_or(true) {
@@ -1712,17 +1745,28 @@ impl App {
                     sub.color,
                     post_state.label
                 ));
+
+                // Build cairo dot with visual properties
+                cairo_dots.push(crate::output::CairoDot {
+                    color: sub.color.clone(),
+                    ring_intensity: sub.ring_intensity,
+                    has_outline: sub.has_outline,
+                    scale: sub.scale,
+                    workspace: sub.workspace,
+                });
             }
 
             tracing::debug!(
-                "update_post_output [{}]: multi-indicator mode ({} indicators, {} texts)",
+                "update_post_output [{}]: multi-indicator mode ({} indicators, {} texts, {} cairo_dots)",
                 item_id,
                 post_state.sub_indicators.len(),
-                texts.len()
+                texts.len(),
+                cairo_dots.len()
             );
 
             let output = ParsedOutput {
                 texts,
+                cairo_dots,
                 icon: post_state.icon.clone(),
                 ..Default::default()
             };

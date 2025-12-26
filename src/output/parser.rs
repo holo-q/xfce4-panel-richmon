@@ -102,7 +102,7 @@ impl Parser {
                             result.popover = Self::parse_popover(&mut reader, &e);
                         }
                         "menu" => {
-                            result.menu = Self::parse_menu(&mut reader);
+                            result.menu = Self::parse_menu(&mut reader, &e);
                         }
                         _ => {}
                     }
@@ -263,10 +263,29 @@ impl Parser {
     }
 
     /// Parse menu tag and its items
-    #[tracing::instrument(skip(reader))]
-    fn parse_menu(reader: &mut Reader<&[u8]>) -> Option<MenuDef> {
+    ///
+    /// Supports `trigger` attribute:
+    /// - `<menu>` or `<menu trigger="right">`: right-click opens menu (default)
+    /// - `<menu trigger="left">` or `<menu trigger="click">`: left-click opens menu
+    #[tracing::instrument(skip(reader, start))]
+    fn parse_menu(reader: &mut Reader<&[u8]>, start: &quick_xml::events::BytesStart) -> Option<MenuDef> {
+        use super::elements::MenuTrigger;
+
+        // Parse trigger attribute
+        let mut trigger = MenuTrigger::Right;
+        for attr in start.attributes().flatten() {
+            let key = String::from_utf8_lossy(attr.key.as_ref()).to_string();
+            if key == "trigger" {
+                let val = String::from_utf8_lossy(&attr.value).to_lowercase();
+                trigger = match val.as_str() {
+                    "left" | "click" => MenuTrigger::Left,
+                    _ => MenuTrigger::Right,
+                };
+            }
+        }
+
         let items = Self::parse_menu_items(reader, "menu");
-        Some(MenuDef { items })
+        Some(MenuDef { items, trigger })
     }
 
     /// Parse menu items recursively

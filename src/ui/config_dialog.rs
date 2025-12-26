@@ -48,6 +48,10 @@ impl ConfigDialog {
         let selected_ids: Rc<RefCell<Vec<String>>> =
             Rc::new(RefCell::new(instance_config.monitor_ids.clone()));
 
+        // Track lane selection (preserves existing lane, allows changing)
+        let selected_lane: Rc<RefCell<Option<String>>> =
+            Rc::new(RefCell::new(instance_config.lane.clone()));
+
         // Track label settings
         let use_label = Rc::new(RefCell::new(instance_config.use_label));
         let label_text = Rc::new(RefCell::new(instance_config.label.clone()));
@@ -165,6 +169,56 @@ impl ConfigDialog {
         label_frame.add(&label_box);
         content_area.pack_start(&label_frame, false, false, 0);
 
+        // Lane selection section
+        let lane_frame = gtk::Frame::new(Some("Lane Selection"));
+        let lane_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        lane_box.set_margin(8);
+
+        let lane_info = gtk::Label::new(Some(
+            "Lanes define monitor groups with layout. Select a lane to enable grouped display."
+        ));
+        lane_info.set_halign(gtk::Align::Start);
+        lane_info.set_line_wrap(true);
+        lane_box.pack_start(&lane_info, false, false, 0);
+
+        let lane_combo_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let lane_label = gtk::Label::new(Some("Lane:"));
+        lane_label.set_halign(gtk::Align::Start);
+
+        let lane_combo = gtk::ComboBoxText::new();
+        lane_combo.append(Some(""), "(None - use monitor list)");
+
+        // Add available lanes from monitors.toml
+        let lane_names: Vec<String> = monitors_toml.lane.keys().cloned().collect();
+        for lane_name in &lane_names {
+            lane_combo.append(Some(lane_name), lane_name);
+        }
+
+        // Set active lane
+        if let Some(ref current_lane) = instance_config.lane {
+            lane_combo.set_active_id(Some(current_lane));
+        } else {
+            lane_combo.set_active_id(Some(""));
+        }
+
+        // Track lane changes
+        {
+            let selected_lane = selected_lane.clone();
+            lane_combo.connect_changed(move |combo| {
+                let active_id = combo.active_id();
+                *selected_lane.borrow_mut() = active_id
+                    .filter(|id| !id.is_empty())
+                    .map(|id| id.to_string());
+            });
+        }
+
+        lane_combo_box.pack_start(&lane_label, false, false, 0);
+        lane_combo_box.pack_start(&lane_combo, true, true, 0);
+        lane_box.pack_start(&lane_combo_box, false, false, 0);
+
+        lane_frame.add(&lane_box);
+        content_area.pack_start(&lane_frame, false, false, 0);
+
         // Help text
         let help_label = gtk::Label::new(Some(
             "Monitor definitions are in ~/Workspace/monitors.toml.\n\
@@ -180,6 +234,7 @@ impl ConfigDialog {
         let response = dialog.run();
         let result = if response == gtk::ResponseType::Ok {
             DialogResult::Save(InstanceConfig {
+                lane: selected_lane.borrow().clone(),
                 monitor_ids: selected_ids.borrow().clone(),
                 use_label: *use_label.borrow(),
                 label: label_text.borrow().clone(),

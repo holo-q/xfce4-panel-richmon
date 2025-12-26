@@ -53,6 +53,9 @@ anyhow = "1"
 tracing = "0.1"
 spaceship-std = { version = "0.1", path = "../../Lib/spaceship-std" }
 
+# Claude-babel for shared indicator rendering (cairo dots with ring glow)
+claude-babel = { path = "../../Daemons/claude-babel" }
+
 # Widget introspection - exposes widget tree via socket for debugging
 # Query with: gtk-introspect richmon
 gtk-introspection = { version = "0.1", path = "../../Lib/gtk-introspection" }

@@ -1,5 +1,23 @@
 //! Parsed element types representing command output
 
+/// A dot to be rendered with cairo (for babel-style indicators)
+///
+/// When cairo_dots is populated, panel_widget uses DrawingArea instead of labels.
+/// This enables ring glow effects and other visual features not possible with Pango.
+#[derive(Debug, Clone)]
+pub struct CairoDot {
+    /// Hex color (e.g., "#f0c040")
+    pub color: String,
+    /// Ring glow intensity (0.0-1.0) - animated aura during token output
+    pub ring_intensity: f64,
+    /// Whether to show outline border
+    pub has_outline: bool,
+    /// Size multiplier (1.0 = default)
+    pub scale: f64,
+    /// Workspace for grouping (None = no boundary)
+    pub workspace: Option<i32>,
+}
+
 /// Parsed command output
 #[derive(Debug, Default, Clone)]
 pub struct ParsedOutput {
@@ -9,6 +27,9 @@ pub struct ParsedOutput {
     /// Each entry becomes its own label widget, avoiding ink_rect overlap issues
     /// that occur when multiple icons are concatenated into a single label
     pub texts: Vec<String>,
+    /// Cairo dots for DrawingArea rendering (babel-style indicators with ring support)
+    /// When populated, panel_widget uses DrawingArea instead of labels
+    pub cairo_dots: Vec<CairoDot>,
     /// Image file path
     pub image: Option<String>,
     /// Icon name from theme
@@ -33,10 +54,22 @@ pub struct ParsedOutput {
     pub streams: Vec<StreamDef>,
 }
 
+/// Menu trigger type - which mouse button opens the menu
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum MenuTrigger {
+    /// Right-click opens menu (default, traditional context menu)
+    #[default]
+    Right,
+    /// Left-click opens menu (button-style, shows as clickable)
+    Left,
+}
+
 /// Context menu definition
 #[derive(Debug, Clone)]
 pub struct MenuDef {
     pub items: Vec<MenuItem>,
+    /// Which mouse button triggers the menu (default: right-click)
+    pub trigger: MenuTrigger,
 }
 
 /// Menu item

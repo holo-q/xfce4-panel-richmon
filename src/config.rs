@@ -40,7 +40,26 @@ pub struct MonitorsToml {
     #[serde(default)]
     pub file: HashMap<String, FileMonitorDef>,
 
-    /// Groups - define display order and visual separation
+    /// Lanes - define layout for different panel instances
+    ///
+    /// Each lane contains a layout array with groups and spacers:
+    /// - Array of strings = group (monitor IDs)
+    /// - Number = spacer (pixels after previous group)
+    ///
+    /// Example:
+    /// ```toml
+    /// [lane.main]
+    /// layout = [
+    ///   ["post.sfx", "post.logging"],  # group
+    ///   8,                              # spacer
+    ///   ["post.keybinds"],              # group
+    /// ]
+    /// ```
+    #[serde(default)]
+    pub lane: HashMap<String, LaneDef>,
+
+    /// Groups - DEPRECATED: use lanes instead
+    /// Kept for backwards compatibility during migration
     #[serde(default)]
     pub group: HashMap<String, GroupDef>,
 }
@@ -194,6 +213,77 @@ pub struct GroupDef {
 
 #[tracing::instrument]
 fn default_group_spacing() -> u32 { 8 }
+
+/// Lane definition from TOML - defines a layout for a panel instance
+///
+/// Lanes replace the old group system with a more flexible inline layout.
+/// Each element in `layout` is either a group (array of monitor IDs) or
+/// a spacer (number of pixels).
+#[derive(Debug, Clone, Deserialize)]
+pub struct LaneDef {
+    /// Layout elements: groups and spacers in display order
+    ///
+    /// - `["post.sfx", "post.logging"]` → group with these monitors
+    /// - `8` → spacer of 8 pixels after previous group
+    #[serde(default)]
+    pub layout: Vec<LaneElement>,
+}
+
+/// Element in a lane layout - either a group of monitors or a spacer
+#[derive(Debug, Clone)]
+pub enum LaneElement {
+    /// Group of monitor IDs to display together
+    Group(Vec<String>),
+    /// Spacer in pixels (applied as margin after previous group)
+    Spacer(u32),
+}
+
+// Custom deserializer for LaneElement to handle mixed array/number in TOML
+impl<'de> Deserialize<'de> for LaneElement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, Visitor, SeqAccess};
+
+        struct LaneElementVisitor;
+
+        impl<'de> Visitor<'de> for LaneElementVisitor {
+            type Value = LaneElement;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an array of strings (group) or a number (spacer)")
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(LaneElement::Spacer(value as u32))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(LaneElement::Spacer(value.max(0) as u32))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut members = Vec::new();
+                while let Some(item) = seq.next_element::<String>()? {
+                    members.push(item);
+                }
+                Ok(LaneElement::Group(members))
+            }
+        }
+
+        deserializer.deserialize_any(LaneElementVisitor)
+    }
+}
 
 // Defaults
 #[tracing::instrument]
@@ -370,13 +460,22 @@ impl MonitorsToml {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InstanceConfig {
-    /// Monitor IDs to display (e.g., ["post.keybinds", "post.palette"])
+    /// Lane to display (e.g., "main", "crypto")
+    /// If set, uses the lane's layout for groups and monitors
+    #[serde(default)]
+    pub lane: Option<String>,
+
+    /// Monitor IDs to display - DEPRECATED: use lane instead
+    /// Kept for backwards compatibility, ignored if lane is set
+    #[serde(default)]
     pub monitor_ids: Vec<String>,
 
     /// Whether to show a label (from legacy genmon)
+    #[serde(default)]
     pub use_label: bool,
 
     /// Label text (from legacy genmon)
+    #[serde(default)]
     pub label: String,
 }
 
@@ -384,6 +483,7 @@ impl Default for InstanceConfig {
     #[tracing::instrument]
     fn default() -> Self {
         Self {
+            lane: None,
             monitor_ids: vec![],
             use_label: false,
             label: String::new(),
@@ -488,11 +588,118 @@ impl Default for Config {
 impl Config {
     /// Build runtime Config from MonitorsToml + InstanceConfig
     ///
-    /// Items are resolved from instance.monitor_ids (all available monitors).
-    /// Groups are resolved from toml.group and define display order + spacing.
-    /// Monitors not in any group are hidden. Group order = display order.
+    /// If instance.lane is set, uses the lane's layout to build groups.
+    /// Otherwise, falls back to deprecated group-based approach.
     #[tracing::instrument(skip_all)]
     pub fn build(toml: &MonitorsToml, instance: &InstanceConfig) -> Self {
+        // Try lane-based config first (new style)
+        if let Some(lane_name) = &instance.lane {
+            if let Some(lane) = toml.lane.get(lane_name) {
+                return Self::build_from_lane(toml, instance, lane_name, lane);
+            } else {
+                tracing::warn!("Lane '{}' not found in monitors.toml, falling back to groups", lane_name);
+            }
+        }
+
+        // Fallback: deprecated group-based approach
+        Self::build_from_groups(toml, instance)
+    }
+
+    /// Build config from lane layout (new style)
+    ///
+    /// Lane layout is a sequence of groups and spacers:
+    /// - Group: array of monitor IDs
+    /// - Spacer: number (pixels after previous group)
+    #[tracing::instrument(skip_all)]
+    fn build_from_lane(toml: &MonitorsToml, instance: &InstanceConfig, lane_name: &str, lane: &LaneDef) -> Self {
+        let mut items = Vec::new();
+        let mut groups = Vec::new();
+        let mut group_idx = 0;
+
+        // Parse layout: groups get spacing from the next Spacer element
+        let mut pending_group: Option<Vec<String>> = None;
+
+        for element in &lane.layout {
+            match element {
+                LaneElement::Group(members) => {
+                    // If there's a pending group without spacer, finalize it with 0 spacing
+                    if let Some(prev_members) = pending_group.take() {
+                        groups.push(Group {
+                            id: format!("{}_{}", lane_name, group_idx),
+                            members: prev_members,
+                            spacing: 0,
+                            item_spacing: None,
+                            order: None, // order is implicit from position
+                        });
+                        group_idx += 1;
+                    }
+                    pending_group = Some(members.clone());
+                }
+                LaneElement::Spacer(pixels) => {
+                    // Finalize pending group with this spacer
+                    if let Some(prev_members) = pending_group.take() {
+                        groups.push(Group {
+                            id: format!("{}_{}", lane_name, group_idx),
+                            members: prev_members,
+                            spacing: *pixels,
+                            item_spacing: None,
+                            order: None,
+                        });
+                        group_idx += 1;
+                    }
+                    // Spacer without preceding group is ignored (or could be leading margin)
+                }
+            }
+        }
+
+        // Finalize last pending group (no trailing spacer)
+        if let Some(prev_members) = pending_group.take() {
+            groups.push(Group {
+                id: format!("{}_{}", lane_name, group_idx),
+                members: prev_members,
+                spacing: 0,
+                item_spacing: None,
+                order: None,
+            });
+        }
+
+        // Resolve all monitor IDs from all groups
+        let all_monitor_ids: Vec<String> = groups.iter()
+            .flat_map(|g| g.members.iter().cloned())
+            .collect();
+
+        for monitor_id in &all_monitor_ids {
+            if let Some((id, source)) = toml.resolve(monitor_id) {
+                items.push(MonitorItem {
+                    id,
+                    source,
+                    format: None,
+                });
+            } else {
+                tracing::warn!("Monitor not found in monitors.toml: {}", monitor_id);
+            }
+        }
+
+        tracing::debug!(
+            "Config built from lane '{}': {} items, {} groups",
+            lane_name,
+            items.len(),
+            groups.len()
+        );
+
+        Config {
+            items,
+            groups,
+            use_label: instance.use_label,
+            label: instance.label.clone(),
+            font: toml.meta.font.clone(),
+            single_row: toml.meta.single_row,
+        }
+    }
+
+    /// Build config from deprecated group definitions (backwards compat)
+    #[tracing::instrument(skip_all)]
+    fn build_from_groups(toml: &MonitorsToml, instance: &InstanceConfig) -> Self {
         let mut items = Vec::new();
 
         for monitor_id in &instance.monitor_ids {
@@ -507,10 +714,7 @@ impl Config {
             }
         }
 
-        // Resolve groups from TOML
-        // Group order in TOML determines display order
-        // Note: HashMap iteration order is not guaranteed, so groups are sorted by name
-        // for deterministic ordering. In the future, consider using a Vec or IndexMap in TOML.
+        // Resolve groups from TOML (deprecated)
         let mut groups: Vec<Group> = toml.group.iter()
             .map(|(name, def)| Group {
                 id: name.clone(),
@@ -521,19 +725,18 @@ impl Config {
             })
             .collect();
 
-        // Sort groups by order field (lower = earlier), then alphabetically for unordered groups
-        // Groups with order=Some(n) come before order=None; within each category, sort by value/name
+        // Sort groups by order field (lower = earlier), then alphabetically
         groups.sort_by(|a, b| {
             match (a.order, b.order) {
-                (Some(ao), Some(bo)) => ao.cmp(&bo),           // Both ordered: by order
-                (Some(_), None) => std::cmp::Ordering::Less,   // Ordered before unordered
-                (None, Some(_)) => std::cmp::Ordering::Greater,// Unordered after ordered
-                (None, None) => a.id.cmp(&b.id),               // Both unordered: alphabetically
+                (Some(ao), Some(bo)) => ao.cmp(&bo),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.id.cmp(&b.id),
             }
         });
 
         tracing::debug!(
-            "Config built: {} items, {} groups",
+            "Config built from groups (deprecated): {} items, {} groups",
             items.len(),
             groups.len()
         );
