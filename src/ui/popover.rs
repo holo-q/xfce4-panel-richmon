@@ -114,10 +114,8 @@ impl PopoverController {
                     container.pack_start(&image, false, false, 0);
                 }
                 PopoverElement::Icon(name) => {
-                    let image = gtk::Image::from_icon_name(
-                        Some(name.as_str()),
-                        gtk::IconSize::Dialog,
-                    );
+                    let image =
+                        gtk::Image::from_icon_name(Some(name.as_str()), gtk::IconSize::Dialog);
                     container.pack_start(&image, false, false, 0);
                 }
                 PopoverElement::Bar(value) => {

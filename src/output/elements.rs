@@ -10,12 +10,17 @@ pub struct CairoDot {
     pub color: String,
     /// Ring glow intensity (0.0-1.0) - animated aura during token output
     pub ring_intensity: f64,
+    /// Optional hex color for a durable semantic ring such as unread completion
+    pub ring_color: Option<String>,
     /// Whether to show outline border
     pub has_outline: bool,
     /// Size multiplier (1.0 = default)
     pub scale: f64,
     /// Workspace for grouping (None = no boundary)
     pub workspace: Option<i32>,
+    /// Semantic request to draw this dot inside the highlighted workspace
+    /// background. The provider does not choose color or style; richmon does.
+    pub highlight_bg: bool,
 }
 
 /// Parsed command output

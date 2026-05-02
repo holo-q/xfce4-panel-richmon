@@ -14,9 +14,7 @@
 //! - All events logged at debug level for diagnostics
 //! - View with: RUST_LOG=richmon=debug journalctl -t richmon -f
 
-use notify::{
-    Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
-};
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
@@ -179,10 +177,7 @@ impl FileWatcherManager {
                     );
 
                     // Only care about modify/create events (ignore delete, access, etc.)
-                    if !matches!(
-                        event.kind,
-                        EventKind::Modify(_) | EventKind::Create(_)
-                    ) {
+                    if !matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
                         debug!(kind = ?event.kind, "Ignoring non-modify/create event");
                         continue;
                     }
@@ -285,4 +280,3 @@ impl FileWatcherManager {
         warn!("File watcher event loop ended - channel closed");
     }
 }
-

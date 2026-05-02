@@ -2,8 +2,8 @@
 //!
 //! Parses genmon-compatible XML tags and new richmon extensions.
 
-mod parser;
 mod elements;
+mod parser;
 
-pub use parser::Parser;
 pub use elements::*;
+pub use parser::Parser;

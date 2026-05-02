@@ -7,11 +7,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::xfce::XfcePanelPlugin;
 use crate::config::{Config, DataSource, InstanceConfig, MonitorsToml};
+use crate::exec::{
+    CommandRunner, DbusEvent, DbusManager, DbusSpec, FileChangeEvent, FileWatcherManager,
+    StreamEvent, StreamManager,
+};
+use crate::output::{ParsedOutput, Parser};
 use crate::ui::PanelWidget;
-use crate::exec::{CommandRunner, DbusEvent, DbusManager, DbusSpec, FileChangeEvent, FileWatcherManager, StreamEvent, StreamManager};
-use crate::output::{Parser, ParsedOutput};
+use crate::xfce::XfcePanelPlugin;
 
 /// Post monitor blink state machine
 ///
@@ -29,16 +32,19 @@ pub enum PostBlinkState {
     /// Fading in - transitioning from idle to active color
     FadingIn {
         target_color: String,
-        progress: f32,        // 0.0 to 1.0
-        start_time_ms: u64,   // glib::monotonic_time() / 1000 at start
+        progress: f32,      // 0.0 to 1.0
+        start_time_ms: u64, // glib::monotonic_time() / 1000 at start
     },
     /// Blink on - showing active color (waiting for timeout to fade out)
     /// effective_fade_out_ms: caller-overridden fade_out duration (or default if no override)
-    BlinkOn { color: String, effective_fade_out_ms: u32 },
+    BlinkOn {
+        color: String,
+        effective_fade_out_ms: u32,
+    },
     /// Fading out - transitioning from active to idle color
     FadingOut {
         from_color: String,
-        progress: f32,        // 0.0 to 1.0
+        progress: f32, // 0.0 to 1.0
         start_time_ms: u64,
     },
     /// Brief off buffer between rapid signals (double-tap juice)
@@ -63,8 +69,8 @@ fn parse_hex_color(hex: &str) -> Option<(u8, u8, u8)> {
 fn lerp_color(from: &str, to: &str, t: f32) -> String {
     let t = t.clamp(0.0, 1.0);
 
-    let (r1, g1, b1) = parse_hex_color(from).unwrap_or((85, 85, 85));  // #555555
-    let (r2, g2, b2) = parse_hex_color(to).unwrap_or((255, 102, 0));   // #ff6600
+    let (r1, g1, b1) = parse_hex_color(from).unwrap_or((85, 85, 85)); // #555555
+    let (r2, g2, b2) = parse_hex_color(to).unwrap_or((255, 102, 0)); // #ff6600
 
     let r = (r1 as f32 + (r2 as f32 - r1 as f32) * t) as u8;
     let g = (g1 as f32 + (g2 as f32 - g1 as f32) * t) as u8;
@@ -132,6 +138,9 @@ pub struct SubIndicator {
     pub x_pos: Option<i32>,
     /// Ring glow intensity (0.0-1.0) - animated aura during token output
     pub ring_intensity: f64,
+    /// Optional ring color for durable semantic state from babel.
+    /// Plain rings are pulses; colored rings persist until cleared by a later event.
+    pub ring_color: Option<String>,
     /// Whether to show outline border (e.g., for question state)
     pub has_outline: bool,
     /// Size multiplier (1.0 = default)
@@ -183,14 +192,27 @@ impl Manifest {
                 },
                 // Full: {"id": {"color": "#ff6600", "fade_out": 400, "workspace": 10}}
                 serde_json::Value::Object(obj) => ManifestEntry {
-                    color: obj.get("color")
+                    color: obj
+                        .get("color")
                         .and_then(|v| v.as_str())
                         .unwrap_or("#ff6600")
                         .to_string(),
-                    fade_in_ms: obj.get("fade_in").and_then(|v| v.as_u64()).map(|v| v as u32),
-                    fade_out_ms: obj.get("fade_out").and_then(|v| v.as_u64()).map(|v| v as u32),
-                    blink_on_ms: obj.get("blink_on").and_then(|v| v.as_u64()).map(|v| v as u32),
-                    workspace: obj.get("workspace").and_then(|v| v.as_i64()).map(|v| v as i32),
+                    fade_in_ms: obj
+                        .get("fade_in")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32),
+                    fade_out_ms: obj
+                        .get("fade_out")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32),
+                    blink_on_ms: obj
+                        .get("blink_on")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32),
+                    workspace: obj
+                        .get("workspace")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as i32),
                 },
                 _ => continue,
             };
@@ -212,12 +234,16 @@ pub enum IndicatorEvent {
         x_pos: Option<i32>,
         /// Ring glow intensity (0.0-1.0) - animated aura during token output
         ring_intensity: f64,
+        /// Optional hex color for durable semantic ring state
+        ring_color: Option<String>,
         /// Whether to show outline border (e.g., for question state)
         has_outline: bool,
         /// Size multiplier (1.0 = default)
         scale: f64,
     },
-    Remove { id: String },
+    Remove {
+        id: String,
+    },
     Clear,
 }
 
@@ -233,8 +259,18 @@ impl IndicatorEvent {
                 color: obj.get("color")?.as_str()?.to_string(),
                 workspace: obj.get("workspace")?.as_u64()? as u32,
                 x_pos: obj.get("x_pos").and_then(|v| v.as_i64()).map(|x| x as i32),
-                ring_intensity: obj.get("ring_intensity").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                has_outline: obj.get("has_outline").and_then(|v| v.as_bool()).unwrap_or(false),
+                ring_intensity: obj
+                    .get("ring_intensity")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0),
+                ring_color: obj
+                    .get("ring_color")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                has_outline: obj
+                    .get("has_outline")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
                 scale: obj.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0),
             }),
             "Remove" => Some(IndicatorEvent::Remove {
@@ -339,6 +375,8 @@ pub enum AppEvent {
     Refresh,
     /// Panel orientation changed
     OrientationChanged(gtk::Orientation),
+    /// Active XFCE workspace changed
+    ActiveWorkspaceChanged,
     /// Panel size changed
     SizeChanged(i32),
     /// Open configuration dialog
@@ -367,6 +405,12 @@ pub struct AppState {
     pub item_errors: HashMap<String, String>,
     /// Post monitor states (keyed by item id)
     pub post_states: HashMap<String, PostState>,
+    /// Active XFCE workspace number from WNCK.
+    ///
+    /// Post providers emit domain facts such as `workspace`; richmon combines
+    /// them with this WM-owned truth to emit semantic `highlight_bg` render
+    /// hints. Providers never customize highlight colors or style.
+    pub active_workspace: Option<i32>,
 }
 
 /// Main application
@@ -393,23 +437,22 @@ impl App {
     pub fn start(plugin: XfcePanelPlugin) {
         // Load monitors.toml (Spaceship ground truth)
         let monitors_toml_path = MonitorsToml::default_path();
-        let monitors_toml = MonitorsToml::load()
-            .unwrap_or_else(|e| {
-                tracing::warn!("Failed to load monitors.toml: {} - using empty config", e);
-                MonitorsToml {
-                    meta: crate::config::MonitorsMeta {
-                        plugin_id: None,
-                        font: None,
-                        single_row: true,
-                    },
-                    post_defaults: Default::default(),
-                    post: HashMap::new(),
-                    command: HashMap::new(),
-                    file: HashMap::new(),
-                    lane: HashMap::new(),
-                    group: HashMap::new(),
-                }
-            });
+        let monitors_toml = MonitorsToml::load().unwrap_or_else(|e| {
+            tracing::warn!("Failed to load monitors.toml: {} - using empty config", e);
+            MonitorsToml {
+                meta: crate::config::MonitorsMeta {
+                    plugin_id: None,
+                    font: None,
+                    single_row: true,
+                },
+                post_defaults: Default::default(),
+                post: HashMap::new(),
+                command: HashMap::new(),
+                file: HashMap::new(),
+                lane: HashMap::new(),
+                group: HashMap::new(),
+            }
+        });
 
         // Load instance config (which monitors this instance displays)
         // monitors.toml is the complete source of truth - use ALL available monitors
@@ -443,6 +486,7 @@ impl App {
             item_outputs: HashMap::new(),
             item_errors: HashMap::new(),
             post_states: HashMap::new(),
+            active_workspace: crate::wnck::active_workspace_number(),
         }));
 
         // Create message channel
@@ -478,7 +522,10 @@ impl App {
                             );
 
                             // Only trigger on modify/create events
-                            if matches!(event.kind, notify::EventKind::Modify(_) | notify::EventKind::Create(_)) {
+                            if matches!(
+                                event.kind,
+                                notify::EventKind::Modify(_) | notify::EventKind::Create(_)
+                            ) {
                                 if event.paths.iter().any(|p| p.ends_with("monitors.toml")) {
                                     tracing::info!("monitors.toml changed - triggering reload");
                                     tx_clone.send(AppEvent::MonitorsTomlChanged).ok();
@@ -525,18 +572,34 @@ impl App {
             widget,
             tx: tx.clone(),
             timer_id: Rc::new(RefCell::new(None)),
-            file_watcher: None, // Will be created in start_timers if needed
+            file_watcher: None,   // Will be created in start_timers if needed
             stream_manager: None, // Will be created in start_timers if needed
-            dbus_manager: None, // Will be created in start_timers if needed
+            dbus_manager: None,   // Will be created in start_timers if needed
             monitors_toml_watcher,
         }));
 
         // Connect panel signals
         {
             let app_ref = app.clone();
-            app.borrow().plugin.connect_orientation_changed(move |orientation| {
-                app_ref.borrow().tx.send(AppEvent::OrientationChanged(orientation)).ok();
+            crate::wnck::connect_active_workspace_changed(move || {
+                app_ref
+                    .borrow()
+                    .tx
+                    .send(AppEvent::ActiveWorkspaceChanged)
+                    .ok();
             });
+        }
+        {
+            let app_ref = app.clone();
+            app.borrow()
+                .plugin
+                .connect_orientation_changed(move |orientation| {
+                    app_ref
+                        .borrow()
+                        .tx
+                        .send(AppEvent::OrientationChanged(orientation))
+                        .ok();
+                });
         }
         {
             let app_ref = app.clone();
@@ -565,13 +628,15 @@ impl App {
         }
         {
             let tx = tx.clone();
-            app.borrow().plugin.connect_remote_event(move |name, _value| {
-                if name == "refresh" {
-                    tx.send(AppEvent::Refresh).ok();
-                    return true;
-                }
-                false
-            });
+            app.borrow()
+                .plugin
+                .connect_remote_event(move |name, _value| {
+                    if name == "refresh" {
+                        tx.send(AppEvent::Refresh).ok();
+                        return true;
+                    }
+                    false
+                });
         }
 
         // Set up event handler
@@ -620,7 +685,11 @@ impl App {
             }
             AppEvent::Refresh => {
                 // Refresh all items
-                let item_ids: Vec<String> = self.state.borrow().config.items
+                let item_ids: Vec<String> = self
+                    .state
+                    .borrow()
+                    .config
+                    .items
                     .iter()
                     .map(|i| i.id.clone())
                     .collect();
@@ -630,12 +699,18 @@ impl App {
             }
             AppEvent::ItemOutput { item_id, output } => {
                 let parsed = Parser::parse(&output);
-                self.state.borrow_mut().item_outputs.insert(item_id.clone(), parsed);
+                self.state
+                    .borrow_mut()
+                    .item_outputs
+                    .insert(item_id.clone(), parsed);
                 self.state.borrow_mut().item_errors.remove(&item_id);
                 self.widget.render_all(&self.state.borrow());
             }
             AppEvent::ItemError { item_id, error } => {
-                self.state.borrow_mut().item_errors.insert(item_id.clone(), error.clone());
+                self.state
+                    .borrow_mut()
+                    .item_errors
+                    .insert(item_id.clone(), error.clone());
                 tracing::warn!(item_id = %item_id, error = %error, "Item execution error");
             }
             AppEvent::FileChanged(file_event) => {
@@ -647,23 +722,41 @@ impl App {
                     "FileChanged event received - updating display"
                 );
                 let parsed = Parser::parse(&file_event.contents);
-                self.state.borrow_mut().item_outputs.insert(file_event.item_id.clone(), parsed);
-                self.state.borrow_mut().item_errors.remove(&file_event.item_id);
+                self.state
+                    .borrow_mut()
+                    .item_outputs
+                    .insert(file_event.item_id.clone(), parsed);
+                self.state
+                    .borrow_mut()
+                    .item_errors
+                    .remove(&file_event.item_id);
                 self.widget.render_all(&self.state.borrow());
             }
             AppEvent::StreamData(stream_event) => {
                 // Stream received a line - parse and update
                 // Note: Each line is treated as a complete output update
                 let parsed = Parser::parse(&stream_event.data);
-                self.state.borrow_mut().item_outputs.insert(stream_event.item_id.clone(), parsed);
-                self.state.borrow_mut().item_errors.remove(&stream_event.item_id);
+                self.state
+                    .borrow_mut()
+                    .item_outputs
+                    .insert(stream_event.item_id.clone(), parsed);
+                self.state
+                    .borrow_mut()
+                    .item_errors
+                    .remove(&stream_event.item_id);
                 self.widget.render_all(&self.state.borrow());
             }
             AppEvent::DbusSignal(dbus_event) => {
                 // D-Bus signal received - parse and update
                 let parsed = Parser::parse(&dbus_event.data);
-                self.state.borrow_mut().item_outputs.insert(dbus_event.item_id.clone(), parsed);
-                self.state.borrow_mut().item_errors.remove(&dbus_event.item_id);
+                self.state
+                    .borrow_mut()
+                    .item_outputs
+                    .insert(dbus_event.item_id.clone(), parsed);
+                self.state
+                    .borrow_mut()
+                    .item_errors
+                    .remove(&dbus_event.item_id);
                 self.widget.render_all(&self.state.borrow());
             }
             AppEvent::PostSignal { item_id, payload } => {
@@ -690,6 +783,21 @@ impl App {
                 self.state.borrow_mut().orientation = orientation;
                 self.widget.set_orientation(orientation);
             }
+            AppEvent::ActiveWorkspaceChanged => {
+                let active_workspace = crate::wnck::active_workspace_number();
+                tracing::info!(
+                    active_workspace,
+                    "Active workspace changed - refreshing highlight-bg semantics"
+                );
+                self.state.borrow_mut().active_workspace = active_workspace;
+
+                let post_ids: Vec<_> = self.state.borrow().post_states.keys().cloned().collect();
+                for id in post_ids {
+                    self.update_post_output(&id);
+                }
+
+                self.widget.render_all(&self.state.borrow());
+            }
             AppEvent::SizeChanged(size) => {
                 self.state.borrow_mut().size = size;
                 // Refresh font CSS to adapt to new panel size
@@ -710,7 +818,11 @@ impl App {
     /// Run/fetch data for a specific item based on its source type
     #[tracing::instrument(skip(self))]
     fn run_item(&self, item_id: &str) {
-        let item = self.state.borrow().config.items
+        let item = self
+            .state
+            .borrow()
+            .config
+            .items
             .iter()
             .find(|i| i.id == item_id)
             .cloned();
@@ -721,14 +833,20 @@ impl App {
 
         match item.source {
             DataSource::Command { command, .. } => {
-                CommandRunner::spawn(&command, move |result| {
-                    match result {
-                        Ok(output) => {
-                            tx.send(AppEvent::ItemOutput { item_id: id, output }).ok();
-                        }
-                        Err(e) => {
-                            tx.send(AppEvent::ItemError { item_id: id, error: e.to_string() }).ok();
-                        }
+                CommandRunner::spawn(&command, move |result| match result {
+                    Ok(output) => {
+                        tx.send(AppEvent::ItemOutput {
+                            item_id: id,
+                            output,
+                        })
+                        .ok();
+                    }
+                    Err(e) => {
+                        tx.send(AppEvent::ItemError {
+                            item_id: id,
+                            error: e.to_string(),
+                        })
+                        .ok();
                     }
                 });
             }
@@ -736,10 +854,18 @@ impl App {
                 // Read file contents
                 match std::fs::read_to_string(&path) {
                     Ok(output) => {
-                        tx.send(AppEvent::ItemOutput { item_id: id, output }).ok();
+                        tx.send(AppEvent::ItemOutput {
+                            item_id: id,
+                            output,
+                        })
+                        .ok();
                     }
                     Err(e) => {
-                        tx.send(AppEvent::ItemError { item_id: id, error: e.to_string() }).ok();
+                        tx.send(AppEvent::ItemError {
+                            item_id: id,
+                            error: e.to_string(),
+                        })
+                        .ok();
                     }
                 }
             }
@@ -765,7 +891,9 @@ impl App {
         let items: Vec<_> = app.borrow().state.borrow().config.items.clone();
 
         // Check if we need to create a file watcher
-        let has_file_sources = items.iter().any(|item| matches!(item.source, DataSource::File { .. }));
+        let has_file_sources = items
+            .iter()
+            .any(|item| matches!(item.source, DataSource::File { .. }));
 
         if has_file_sources {
             // Create a separate channel for file change events that converts to AppEvent
@@ -788,7 +916,9 @@ impl App {
                     for item in &items {
                         if let DataSource::File { path, debounce_ms } = &item.source {
                             let path_buf = std::path::PathBuf::from(path);
-                            if let Err(e) = watcher.watch(path_buf.clone(), item.id.clone(), *debounce_ms) {
+                            if let Err(e) =
+                                watcher.watch(path_buf.clone(), item.id.clone(), *debounce_ms)
+                            {
                                 eprintln!(
                                     "richmon: failed to watch {} for item {}: {}",
                                     path, item.id, e
@@ -814,13 +944,19 @@ impl App {
                 let item_id = item.id.clone();
 
                 // Initial poll
-                tx.send(AppEvent::Poll { item_id: item_id.clone() }).ok();
+                tx.send(AppEvent::Poll {
+                    item_id: item_id.clone(),
+                })
+                .ok();
 
                 // Set up recurring timer
                 glib::timeout_add_local(
                     std::time::Duration::from_millis(*interval_ms as u64),
                     move || {
-                        tx.send(AppEvent::Poll { item_id: item_id.clone() }).ok();
+                        tx.send(AppEvent::Poll {
+                            item_id: item_id.clone(),
+                        })
+                        .ok();
                         glib::ControlFlow::Continue
                     },
                 );
@@ -836,7 +972,10 @@ impl App {
 
         // Set up socket/FIFO stream readers
         let has_stream_sources = items.iter().any(|item| {
-            matches!(item.source, DataSource::Socket { .. } | DataSource::Fifo { .. })
+            matches!(
+                item.source,
+                DataSource::Socket { .. } | DataSource::Fifo { .. }
+            )
         });
 
         if has_stream_sources {
@@ -881,9 +1020,9 @@ impl App {
         }
 
         // Set up D-Bus signal subscriptions
-        let has_dbus_sources = items.iter().any(|item| {
-            matches!(item.source, DataSource::Dbus { .. })
-        });
+        let has_dbus_sources = items
+            .iter()
+            .any(|item| matches!(item.source, DataSource::Dbus { .. }));
 
         if has_dbus_sources {
             // Create a separate channel for D-Bus events
@@ -902,7 +1041,13 @@ impl App {
 
             // Set up subscriptions for all D-Bus sources
             for item in &items {
-                if let DataSource::Dbus { bus, path, interface, signal } = &item.source {
+                if let DataSource::Dbus {
+                    bus,
+                    path,
+                    interface,
+                    signal,
+                } = &item.source
+                {
                     let spec = DbusSpec {
                         bus: bus.clone(),
                         path: path.clone(),
@@ -923,7 +1068,20 @@ impl App {
 
         // Set up Post monitor Unix sockets and initialize states
         for item in &items {
-            if let DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms, fade_in_ms, fade_out_ms, fade_steps, allow_caller_timing } = &item.source {
+            if let DataSource::Post {
+                channel,
+                label,
+                icon,
+                default_color,
+                idle_color,
+                blink_on_ms,
+                blink_off_ms,
+                fade_in_ms,
+                fade_out_ms,
+                fade_steps,
+                allow_caller_timing,
+            } = &item.source
+            {
                 tracing::info!(
                     item_id = %item.id,
                     label = %label,
@@ -950,22 +1108,26 @@ impl App {
                     timer_id: None,
                 };
 
-                app.borrow().state.borrow_mut().post_states.insert(item.id.clone(), post_state);
+                app.borrow()
+                    .state
+                    .borrow_mut()
+                    .post_states
+                    .insert(item.id.clone(), post_state);
 
                 // Initialize output with idle state
                 {
-                    let text = format!(
-                        "<span foreground=\"{}\">{}</span>",
-                        idle_color,
-                        label
-                    );
+                    let text = format!("<span foreground=\"{}\">{}</span>", idle_color, label);
 
                     let output = ParsedOutput {
                         text: Some(text),
                         icon: icon.clone(),
                         ..Default::default()
                     };
-                    app.borrow().state.borrow_mut().item_outputs.insert(item.id.clone(), output);
+                    app.borrow()
+                        .state
+                        .borrow_mut()
+                        .item_outputs
+                        .insert(item.id.clone(), output);
                 }
 
                 // Remove stale socket file if it exists
@@ -1002,24 +1164,35 @@ impl App {
                                 // Manifest: {"session-id": "#ff6600", ...}
                                 let payload = SignalPayload::parse(data);
 
-                                tracing::info!("Post signal received: {} ({:?})", item_id,
+                                tracing::info!(
+                                    "Post signal received: {} ({:?})",
+                                    item_id,
                                     match &payload {
-                                        SignalPayload::Single { color, .. } => format!("single: {:?}", color),
-                                        SignalPayload::Manifest(m) => format!("manifest: {} indicators", m.indicators.len()),
+                                        SignalPayload::Single { color, .. } =>
+                                            format!("single: {:?}", color),
+                                        SignalPayload::Manifest(m) =>
+                                            format!("manifest: {} indicators", m.indicators.len()),
                                         SignalPayload::Event(e) => format!("event: {:?}", e),
                                     }
                                 );
 
-                                if tx.send(AppEvent::PostSignal {
-                                    item_id: item_id.clone(),
-                                    payload,
-                                }).is_err() {
+                                if tx
+                                    .send(AppEvent::PostSignal {
+                                        item_id: item_id.clone(),
+                                        payload,
+                                    })
+                                    .is_err()
+                                {
                                     // Channel closed, exit thread
                                     return;
                                 }
                             }
                             Err(e) => {
-                                tracing::warn!("Error reading from socket {}: {}", socket_path_clone, e);
+                                tracing::warn!(
+                                    "Error reading from socket {}: {}",
+                                    socket_path_clone,
+                                    e
+                                );
                                 // Socket error - sleep briefly and continue
                                 std::thread::sleep(std::time::Duration::from_millis(100));
                             }
@@ -1049,7 +1222,9 @@ impl App {
         use crate::ui::{ConfigDialog, DialogResult};
 
         // Get the toplevel window for the dialog parent
-        let toplevel = self.plugin.container
+        let toplevel = self
+            .plugin
+            .container
             .toplevel()
             .and_then(|w| w.downcast::<gtk::Window>().ok());
 
@@ -1151,7 +1326,9 @@ impl App {
 
         tracing::debug!(
             "Monitor IDs: {} -> {} (changed: {})",
-            old_count, new_count, monitors_changed
+            old_count,
+            new_count,
+            monitors_changed
         );
 
         // Update instance config to include all monitors from toml
@@ -1191,9 +1368,15 @@ impl App {
             // Collect updates first, then apply (avoids borrow conflicts)
             let updates: Vec<_> = {
                 let state = self.state.borrow();
-                state.config.items.iter()
+                state
+                    .config
+                    .items
+                    .iter()
                     .filter_map(|item| {
-                        if let crate::config::DataSource::Post { label, idle_color, .. } = &item.source {
+                        if let crate::config::DataSource::Post {
+                            label, idle_color, ..
+                        } = &item.source
+                        {
                             Some((item.id.clone(), label.clone(), idle_color.clone()))
                         } else {
                             None
@@ -1250,7 +1433,10 @@ impl App {
         post_state.timer_id = Some(glib::timeout_add_local(
             std::time::Duration::from_millis(interval_ms as u64),
             move || {
-                tx.send(AppEvent::PostFadeTick { item_id: id.clone() }).ok();
+                tx.send(AppEvent::PostFadeTick {
+                    item_id: id.clone(),
+                })
+                .ok();
                 glib::ControlFlow::Continue
             },
         ));
@@ -1292,11 +1478,30 @@ impl App {
         };
 
         match event {
-            IndicatorEvent::Set { id, color, workspace, x_pos, ring_intensity, has_outline, scale } => {
-                tracing::debug!("Event::Set {{ {}, {}, ws:{}, x:{:?}, ring:{:.2} }}", id, color, workspace, x_pos, ring_intensity);
+            IndicatorEvent::Set {
+                id,
+                color,
+                workspace,
+                x_pos,
+                ring_intensity,
+                ring_color,
+                has_outline,
+                scale,
+            } => {
+                tracing::debug!(
+                    "Event::Set {{ {}, {}, ws:{}, x:{:?}, ring:{:.2}, ring_color:{:?} }}",
+                    id,
+                    color,
+                    workspace,
+                    x_pos,
+                    ring_intensity,
+                    ring_color
+                );
                 // Update or insert sub-indicator
-                let sub = post_state.sub_indicators.entry(id.clone()).or_insert_with(|| {
-                    SubIndicator {
+                let sub = post_state
+                    .sub_indicators
+                    .entry(id.clone())
+                    .or_insert_with(|| SubIndicator {
                         id: id.clone(),
                         blink_state: PostBlinkState::Idle,
                         color: color.clone(),
@@ -1306,15 +1511,16 @@ impl App {
                         workspace: Some(workspace as i32),
                         x_pos,
                         ring_intensity,
+                        ring_color: ring_color.clone(),
                         has_outline,
                         scale,
                         timer_id: None,
-                    }
-                });
+                    });
                 sub.color = color.clone();
                 sub.workspace = Some(workspace as i32);
                 sub.x_pos = x_pos;
                 sub.ring_intensity = ring_intensity;
+                sub.ring_color = ring_color;
                 sub.has_outline = has_outline;
                 sub.scale = scale;
                 // Set to BLINK_ON to show the indicator
@@ -1352,7 +1558,11 @@ impl App {
     /// Handle manifest payload - update sub-indicators to match provider state
     /// Manifest is authoritative: indicators not in manifest are removed
     fn handle_post_signal_manifest(&mut self, item_id: &str, manifest: Manifest) {
-        tracing::debug!("Post manifest: {} ({} indicators)", item_id, manifest.indicators.len());
+        tracing::debug!(
+            "Post manifest: {} ({} indicators)",
+            item_id,
+            manifest.indicators.len()
+        );
 
         let mut state = self.state.borrow_mut();
         let Some(post_state) = state.post_states.get_mut(item_id) else {
@@ -1361,7 +1571,8 @@ impl App {
         };
 
         // Cancel timers for indicators being removed
-        let current_ids: std::collections::HashSet<_> = post_state.sub_indicators.keys().cloned().collect();
+        let current_ids: std::collections::HashSet<_> =
+            post_state.sub_indicators.keys().cloned().collect();
         let new_ids: std::collections::HashSet<_> = manifest.indicators.keys().cloned().collect();
 
         for removed_id in current_ids.difference(&new_ids) {
@@ -1373,7 +1584,9 @@ impl App {
         }
 
         // Remove indicators not in manifest
-        post_state.sub_indicators.retain(|k, _| manifest.indicators.contains_key(k));
+        post_state
+            .sub_indicators
+            .retain(|k, _| manifest.indicators.contains_key(k));
 
         // Update or create indicators from manifest
         for (sub_id, entry) in manifest.indicators {
@@ -1394,6 +1607,7 @@ impl App {
                     workspace: entry.workspace,
                     x_pos: None, // Manifest mode doesn't provide x_pos
                     ring_intensity: 0.0,
+                    ring_color: None,
                     has_outline: false,
                     scale: 1.0,
                     timer_id: None,
@@ -1409,8 +1623,18 @@ impl App {
     }
 
     /// Handle legacy single-color signal
-    fn handle_post_signal_legacy(&mut self, item_id: &str, color: Option<String>, overrides: SignalOverrides) {
-        tracing::debug!("Post signal: {} color={:?} overrides={:?}", item_id, color, overrides);
+    fn handle_post_signal_legacy(
+        &mut self,
+        item_id: &str,
+        color: Option<String>,
+        overrides: SignalOverrides,
+    ) {
+        tracing::debug!(
+            "Post signal: {} color={:?} overrides={:?}",
+            item_id,
+            color,
+            overrides
+        );
         let mut state = self.state.borrow_mut();
         let Some(post_state) = state.post_states.get_mut(item_id) else {
             tracing::warn!("Post signal for unknown item: {}", item_id);
@@ -1440,8 +1664,13 @@ impl App {
             post_state.blink_on_ms
         };
 
-        tracing::debug!("Post blink: {} -> {} (state: {:?}, fade_in={}ms)",
-            item_id, blink_color, post_state.blink_state, effective_fade_in);
+        tracing::debug!(
+            "Post blink: {} -> {} (state: {:?}, fade_in={}ms)",
+            item_id,
+            blink_color,
+            post_state.blink_state,
+            effective_fade_in
+        );
 
         // Cancel any existing timer
         if let Some(timer_id) = post_state.timer_id.take() {
@@ -1486,7 +1715,9 @@ impl App {
             }
             PostBlinkState::BlinkOn { .. } => {
                 // Double-tap juice: transition to BLINK_OFF_BUFFER
-                post_state.blink_state = PostBlinkState::BlinkOffBuffer { pending_color: blink_color };
+                post_state.blink_state = PostBlinkState::BlinkOffBuffer {
+                    pending_color: blink_color,
+                };
                 let duration = post_state.blink_off_ms;
                 let tx = self.tx.clone();
                 let id = item_id.to_string();
@@ -1499,7 +1730,9 @@ impl App {
             }
             PostBlinkState::BlinkOffBuffer { .. } => {
                 // Already in buffer, just update the pending color
-                post_state.blink_state = PostBlinkState::BlinkOffBuffer { pending_color: blink_color };
+                post_state.blink_state = PostBlinkState::BlinkOffBuffer {
+                    pending_color: blink_color,
+                };
                 // Timer continues running
             }
         }
@@ -1521,7 +1754,11 @@ impl App {
         let now = Self::now_ms();
 
         match &post_state.blink_state {
-            PostBlinkState::FadingIn { target_color, start_time_ms, .. } => {
+            PostBlinkState::FadingIn {
+                target_color,
+                start_time_ms,
+                ..
+            } => {
                 let elapsed = now.saturating_sub(*start_time_ms);
                 let progress = if post_state.fade_in_ms > 0 {
                     (elapsed as f32 / post_state.fade_in_ms as f32).min(1.0)
@@ -1562,7 +1799,11 @@ impl App {
                     };
                 }
             }
-            PostBlinkState::FadingOut { from_color, start_time_ms, .. } => {
+            PostBlinkState::FadingOut {
+                from_color,
+                start_time_ms,
+                ..
+            } => {
                 let elapsed = now.saturating_sub(*start_time_ms);
                 let progress = if post_state.fade_out_ms > 0 {
                     (elapsed as f32 / post_state.fade_out_ms as f32).min(1.0)
@@ -1613,7 +1854,10 @@ impl App {
         post_state.timer_id = None;
 
         match &post_state.blink_state {
-            PostBlinkState::BlinkOn { color, effective_fade_out_ms } => {
+            PostBlinkState::BlinkOn {
+                color,
+                effective_fade_out_ms,
+            } => {
                 // Timeout from BLINK_ON -> start fade out (or instant to IDLE)
                 // Use the effective_fade_out_ms stored from the signal (may include caller override)
                 if *effective_fade_out_ms > 0 {
@@ -1678,6 +1922,7 @@ impl App {
             tracing::warn!("update_post_output: unknown item {}", item_id);
             return;
         };
+        let active_workspace = state.active_workspace;
 
         // Multi-indicator mode: each sub-indicator becomes its own label widget
         // Provider sends full state snapshot via manifest, we display it as-is
@@ -1717,7 +1962,10 @@ impl App {
             });
 
             // Log sorted order for debugging
-            let order: Vec<_> = indicators.iter().map(|i| format!("{}:ws{}:x{:?}", i.id, i.workspace.unwrap_or(-1), i.x_pos)).collect();
+            let order: Vec<_> = indicators
+                .iter()
+                .map(|i| format!("{}:ws{}:x{:?}", i.id, i.workspace.unwrap_or(-1), i.x_pos))
+                .collect();
             tracing::debug!("Indicator order: {:?}", order);
 
             // Track previous workspace to insert spacing between groups
@@ -1742,17 +1990,18 @@ impl App {
                 // Color comes from manifest - provider controls what's active
                 texts.push(format!(
                     "<span foreground=\"{}\">{}</span>",
-                    sub.color,
-                    post_state.label
+                    sub.color, post_state.label
                 ));
 
                 // Build cairo dot with visual properties
                 cairo_dots.push(crate::output::CairoDot {
                     color: sub.color.clone(),
                     ring_intensity: sub.ring_intensity,
+                    ring_color: sub.ring_color.clone(),
                     has_outline: sub.has_outline,
                     scale: sub.scale,
                     workspace: sub.workspace,
+                    highlight_bg: sub.workspace.is_some() && sub.workspace == active_workspace,
                 });
             }
 
@@ -1777,26 +2026,41 @@ impl App {
         // Legacy single-indicator mode with full blink/fade state machine
         let (state_name, color) = match &post_state.blink_state {
             PostBlinkState::Idle => ("idle", post_state.idle_color.clone()),
-            PostBlinkState::FadingIn { target_color, progress, .. } => {
+            PostBlinkState::FadingIn {
+                target_color,
+                progress,
+                ..
+            } => {
                 // Interpolate from idle to target
-                ("fading_in", lerp_color(&post_state.idle_color, target_color, *progress))
+                (
+                    "fading_in",
+                    lerp_color(&post_state.idle_color, target_color, *progress),
+                )
             }
             PostBlinkState::BlinkOn { color, .. } => ("blink_on", color.clone()),
-            PostBlinkState::FadingOut { from_color, progress, .. } => {
+            PostBlinkState::FadingOut {
+                from_color,
+                progress,
+                ..
+            } => {
                 // Interpolate from active to idle
-                ("fading_out", lerp_color(from_color, &post_state.idle_color, *progress))
+                (
+                    "fading_out",
+                    lerp_color(from_color, &post_state.idle_color, *progress),
+                )
             }
             PostBlinkState::BlinkOffBuffer { .. } => ("off_buffer", post_state.idle_color.clone()),
         };
 
-        tracing::trace!("update_post_output [{}]: state={} color={}", item_id, state_name, color);
+        tracing::trace!(
+            "update_post_output [{}]: state={} color={}",
+            item_id,
+            state_name,
+            color
+        );
 
         // Build pango markup with color
-        let text = format!(
-            "<span foreground=\"{}\">{}</span>",
-            color,
-            post_state.label
-        );
+        let text = format!("<span foreground=\"{}\">{}</span>", color, post_state.label);
 
         let output = ParsedOutput {
             text: Some(text),

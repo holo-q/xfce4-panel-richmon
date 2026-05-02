@@ -1,8 +1,8 @@
 //! Command spawning and output capture
 
-use std::process::{Command, Stdio};
-use std::io::Read;
 use anyhow::Result;
+use std::io::Read;
+use std::process::{Command, Stdio};
 
 pub struct CommandRunner;
 

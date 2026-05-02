@@ -3,8 +3,8 @@
 //! These are minimal bindings - just enough to register as a panel plugin
 //! and respond to panel events. Configuration uses serde JSON instead of xfconf.
 
-use libc::{c_char, c_int};
 use glib_sys::gboolean;
+use libc::{c_char, c_int};
 
 /// Opaque pointer to XfcePanelPlugin widget
 pub type XfcePanelPluginPointer = *mut gtk_sys::GtkWidget;
@@ -49,8 +49,12 @@ extern "C" {
     pub fn xfce_panel_plugin_get_display_name(plugin: XfcePanelPluginPointer) -> *const c_char;
 
     // Panel geometry
-    pub fn xfce_panel_plugin_get_orientation(plugin: XfcePanelPluginPointer) -> gtk_sys::GtkOrientation;
-    pub fn xfce_panel_plugin_get_screen_position(plugin: XfcePanelPluginPointer) -> XfceScreenPosition;
+    pub fn xfce_panel_plugin_get_orientation(
+        plugin: XfcePanelPluginPointer,
+    ) -> gtk_sys::GtkOrientation;
+    pub fn xfce_panel_plugin_get_screen_position(
+        plugin: XfcePanelPluginPointer,
+    ) -> XfceScreenPosition;
     pub fn xfce_panel_plugin_get_size(plugin: XfcePanelPluginPointer) -> c_int;
     pub fn xfce_panel_plugin_get_mode(plugin: XfcePanelPluginPointer) -> XfcePanelPluginMode;
     pub fn xfce_panel_plugin_get_nrows(plugin: XfcePanelPluginPointer) -> c_int;
@@ -63,12 +67,21 @@ extern "C" {
     // Menu integration
     pub fn xfce_panel_plugin_menu_show_about(plugin: XfcePanelPluginPointer);
     pub fn xfce_panel_plugin_menu_show_configure(plugin: XfcePanelPluginPointer);
-    pub fn xfce_panel_plugin_add_action_widget(plugin: XfcePanelPluginPointer, widget: *mut gtk_sys::GtkWidget);
-    pub fn xfce_panel_plugin_menu_insert_item(plugin: XfcePanelPluginPointer, item: *mut gtk_sys::GtkMenuItem);
+    pub fn xfce_panel_plugin_add_action_widget(
+        plugin: XfcePanelPluginPointer,
+        widget: *mut gtk_sys::GtkWidget,
+    );
+    pub fn xfce_panel_plugin_menu_insert_item(
+        plugin: XfcePanelPluginPointer,
+        item: *mut gtk_sys::GtkMenuItem,
+    );
 
     // Configuration file paths (we use these for JSON config location)
     pub fn xfce_panel_plugin_lookup_rc_file(plugin: XfcePanelPluginPointer) -> *mut c_char;
-    pub fn xfce_panel_plugin_save_location(plugin: XfcePanelPluginPointer, create: gboolean) -> *mut c_char;
+    pub fn xfce_panel_plugin_save_location(
+        plugin: XfcePanelPluginPointer,
+        create: gboolean,
+    ) -> *mut c_char;
 }
 
 #[link(name = "xfce4util")]

@@ -5,8 +5,8 @@
 //! and lets the user pick which ones this panel instance should show.
 
 use gtk::prelude::*;
-use std::rc::Rc;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::config::{InstanceConfig, MonitorsToml};
 
@@ -68,7 +68,7 @@ impl ConfigDialog {
 
         // Info label
         let info_label = gtk::Label::new(Some(
-            "Select monitors to display from ~/Workspace/monitors.toml"
+            "Select monitors to display from ~/Workspace/monitors.toml",
         ));
         info_label.set_halign(gtk::Align::Start);
         info_label.set_margin_bottom(8);
@@ -85,10 +85,8 @@ impl ConfigDialog {
             monitors_box.pack_start(&empty_label, false, false, 0);
         } else {
             // Scrolled window for monitor checkboxes
-            let scrolled = gtk::ScrolledWindow::new(
-                None::<&gtk::Adjustment>,
-                None::<&gtk::Adjustment>,
-            );
+            let scrolled =
+                gtk::ScrolledWindow::new(None::<&gtk::Adjustment>, None::<&gtk::Adjustment>);
             scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
             scrolled.set_vexpand(true);
 
@@ -175,7 +173,7 @@ impl ConfigDialog {
         lane_box.set_margin(8);
 
         let lane_info = gtk::Label::new(Some(
-            "Lanes define monitor groups with layout. Select a lane to enable grouped display."
+            "Lanes define monitor groups with layout. Select a lane to enable grouped display.",
         ));
         lane_info.set_halign(gtk::Align::Start);
         lane_info.set_line_wrap(true);
@@ -222,7 +220,7 @@ impl ConfigDialog {
         // Help text
         let help_label = gtk::Label::new(Some(
             "Monitor definitions are in ~/Workspace/monitors.toml.\n\
-             Edit that file and save to live-reload changes."
+             Edit that file and save to live-reload changes.",
         ));
         help_label.set_halign(gtk::Align::Start);
         help_label.set_margin_top(8);
@@ -261,10 +259,7 @@ impl ConfigDialog {
 
         if let Some(id) = monitor_id.strip_prefix("command.") {
             if let Some(def) = toml.command.get(id) {
-                return format!(
-                    "Command: {}\nInterval: {}ms",
-                    def.command, def.interval_ms
-                );
+                return format!("Command: {}\nInterval: {}ms", def.command, def.interval_ms);
             }
         }
 

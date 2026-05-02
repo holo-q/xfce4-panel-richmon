@@ -8,8 +8,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::app::AppState;
-use crate::output::{ParsedOutput, MenuDef, MenuTrigger, PopoverDef, PopoverElement};
 use crate::exec::CommandRunner;
+use crate::output::{MenuDef, MenuTrigger, ParsedOutput, PopoverDef, PopoverElement};
 use crate::ui::{ContextMenu, PopoverController};
 
 // =============================================================================
@@ -23,6 +23,43 @@ const DEFAULT_ITEM_SPACING: i32 = 6;
 /// Extra margin applied after workspace boundaries in multi-indicator mode
 /// This creates visual separation between sessions on different workspaces
 const WORKSPACE_BOUNDARY_MARGIN: i32 = DEFAULT_ITEM_SPACING;
+
+const DOT_RADIUS: f64 = 4.0;
+const DOT_SPACING: f64 = 10.0;
+const DOT_BASE_MARGIN: f64 = 4.0;
+const HIGHLIGHT_BG_PAD_X: f64 = 4.0;
+
+fn dot_layout_width(dots: &[crate::output::CairoDot]) -> i32 {
+    if dots.is_empty() {
+        return 0;
+    }
+
+    let workspace_gaps = dots
+        .windows(2)
+        .filter(|pair| match (pair[0].workspace, pair[1].workspace) {
+            (Some(a), Some(b)) => a != b,
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        })
+        .count() as f64;
+
+    (dots.len() as f64 * DOT_SPACING
+        + DOT_BASE_MARGIN * 2.0
+        + workspace_gaps * WORKSPACE_BOUNDARY_MARGIN as f64
+        + HIGHLIGHT_BG_PAD_X * 2.0)
+        .ceil() as i32
+}
+
+fn draw_highlight_bg(ctx: &cairo::Context, color: &gdk::RGBA, start: f64, end: f64, height: f64) {
+    ctx.rectangle(start, 0.0, end - start, height);
+    ctx.set_source_rgba(
+        color.red() as f64,
+        color.green() as f64,
+        color.blue() as f64,
+        0.28,
+    );
+    let _ = ctx.fill();
+}
 
 // =============================================================================
 // Font Size Constants
@@ -152,7 +189,9 @@ impl PanelWidget {
         image.style_context().add_class("richmon_image");
 
         let progress_bar = gtk::ProgressBar::new();
-        progress_bar.style_context().add_class("richmon_progressbar");
+        progress_bar
+            .style_context()
+            .add_class("richmon_progressbar");
         progress_bar.set_orientation(match state.orientation {
             gtk::Orientation::Horizontal => gtk::Orientation::Vertical,
             _ => gtk::Orientation::Horizontal,
@@ -234,7 +273,10 @@ impl PanelWidget {
             let font_desc = pango::FontDescription::from_string(font);
             if let Some(fam) = font_desc.family() {
                 // Font stack: configured font (icons) → monospace fallback for text
-                css.push_str(&format!("    font-family: \"{}\", \"JetBrains Mono\", \"Fira Code\", monospace;\n", fam));
+                css.push_str(&format!(
+                    "    font-family: \"{}\", \"JetBrains Mono\", \"Fira Code\", monospace;\n",
+                    fam
+                ));
             }
             let size = font_desc.size();
             let size_pt = if size > 0 {
@@ -258,7 +300,8 @@ impl PanelWidget {
 
         // Button styling for left-trigger menus (richspace-style clickable buttons)
         // Applied when menu has trigger="left" - makes the widget look like a clickable button
-        css.push_str(r#"
+        css.push_str(
+            r#"
 .richmon_button {
     padding: 2px 6px;
     margin: 1px 2px;
@@ -275,7 +318,8 @@ impl PanelWidget {
 .richmon_button:active {
     background: alpha(@theme_selected_bg_color, 0.3);
 }
-"#);
+"#,
+        );
 
         tracing::info!("Applying font CSS: {}", css.replace('\n', " "));
         self.apply_css(&css);
@@ -314,9 +358,12 @@ impl PanelWidget {
         *self.menu_def.borrow_mut() = None;
 
         // Helper to process an item's output
-        let process_item = |item_id: &str, item_outputs: &std::collections::HashMap<String, ParsedOutput>,
-                            combined_tooltip: &mut String, click_cmd: &Rc<RefCell<Option<String>>>,
-                            menu_def: &Rc<RefCell<Option<MenuDef>>>| -> Option<String> {
+        let process_item = |item_id: &str,
+                            item_outputs: &std::collections::HashMap<String, ParsedOutput>,
+                            combined_tooltip: &mut String,
+                            click_cmd: &Rc<RefCell<Option<String>>>,
+                            menu_def: &Rc<RefCell<Option<MenuDef>>>|
+         -> Option<String> {
             let output = item_outputs.get(item_id)?;
 
             // Collect tooltip
@@ -329,7 +376,9 @@ impl PanelWidget {
 
             // Capture first click command
             if click_cmd.borrow().is_none() {
-                *click_cmd.borrow_mut() = output.txtclick_cmd.clone()
+                *click_cmd.borrow_mut() = output
+                    .txtclick_cmd
+                    .clone()
                     .or_else(|| output.click_cmd.clone())
                     .or_else(|| output.iconclick_cmd.clone());
             }
@@ -362,7 +411,8 @@ impl PanelWidget {
 
                 // Create fresh box for each group
                 for group in state.config.groups.iter() {
-                    let item_spacing = group.item_spacing
+                    let item_spacing = group
+                        .item_spacing
                         .map(|s| s as i32)
                         .unwrap_or(DEFAULT_ITEM_SPACING);
                     let group_box = gtk::Box::new(gtk::Orientation::Horizontal, item_spacing);
@@ -406,10 +456,11 @@ impl PanelWidget {
                     );
 
                     if let Some(output) = state.item_outputs.get(member_id) {
-                        // Cairo dot mode: use DrawingArea with shared rendering when any dot has
-                        // ring_intensity > 0 or has_outline. Provides visual effects not possible with Pango.
-                        let use_cairo = !output.cairo_dots.is_empty() &&
-                            output.cairo_dots.iter().any(|d| d.ring_intensity > 0.01 || d.has_outline);
+                        // Cairo dot mode owns the geometry for dot indicators.
+                        // Do not switch between Pango labels and DrawingArea based on transient
+                        // visual state like `highlight_bg`; that changes widget allocation and
+                        // makes every neighboring monitor subtly shift on workspace switches.
+                        let use_cairo = !output.cairo_dots.is_empty();
 
                         if use_cairo {
                             tracing::debug!(
@@ -422,41 +473,93 @@ impl PanelWidget {
                             let dots = output.cairo_dots.clone();
                             let drawing_area = gtk::DrawingArea::new();
 
-                            // Calculate size: 8px per dot + spacing + margins for rings
-                            let dot_radius = 4.0;
-                            let dot_spacing = 10.0;
-                            let dot_count = dots.len() as i32;
-                            let width = ((dot_count as f64) * dot_spacing + 8.0) as i32;
-                            let height = 16;
+                            // Calculate size from dot count plus semantic workspace gaps/highlights.
+                            // Providers only mark `highlight_bg`; richmon owns the actual shape,
+                            // color, alpha, and padding.
+                            let dot_radius = DOT_RADIUS;
+                            let dot_spacing = DOT_SPACING;
+                            let width = dot_layout_width(&dots);
+                            let height = state.size.max(16);
                             drawing_area.set_size_request(width, height);
 
                             drawing_area.connect_draw(move |widget, ctx| {
                                 let height = widget.allocated_height() as f64;
                                 let center_y = height / 2.0;
+                                let selected_bg = widget
+                                    .style_context()
+                                    .lookup_color("theme_selected_bg_color")
+                                    .unwrap_or_else(|| gdk::RGBA::new(0.27, 0.39, 0.55, 1.0));
 
                                 // Track previous workspace for spacing
                                 let mut prev_workspace: Option<i32> = None;
-                                let mut x = dot_spacing / 2.0 + 4.0; // Start with margin
+                                let mut x = dot_spacing / 2.0 + DOT_BASE_MARGIN; // Start with margin
+                                let mut positioned = Vec::with_capacity(dots.len());
 
                                 for dot in &dots {
                                     // Add extra space at workspace boundaries
                                     if let Some(prev) = prev_workspace {
                                         if dot.workspace.map(|w| w != prev).unwrap_or(false) {
-                                            x += 6.0; // Workspace gap
+                                            x += WORKSPACE_BOUNDARY_MARGIN as f64;
                                         }
                                     }
                                     prev_workspace = dot.workspace.or(prev_workspace);
+                                    positioned.push((x, dot));
+                                    x += dot_spacing;
+                                }
 
-                                    // Use shared rendering from claude-babel
-                                    let style = spaceship_std::visual::DotStyle {
-                                        color: spaceship_std::visual::Rgb::from_hex(&dot.color),
-                                        ring_intensity: dot.ring_intensity,
+                                let mut highlight_start: Option<f64> = None;
+                                let mut highlight_end: Option<f64> = None;
+                                for (x, dot) in &positioned {
+                                    if dot.highlight_bg {
+                                        highlight_start
+                                            .get_or_insert(*x - dot_radius - HIGHLIGHT_BG_PAD_X);
+                                        highlight_end = Some(*x + dot_radius + HIGHLIGHT_BG_PAD_X);
+                                    } else if let (Some(start), Some(end)) =
+                                        (highlight_start.take(), highlight_end.take())
+                                    {
+                                        draw_highlight_bg(ctx, &selected_bg, start, end, height);
+                                    }
+                                }
+                                if let (Some(start), Some(end)) = (highlight_start, highlight_end) {
+                                    draw_highlight_bg(ctx, &selected_bg, start, end, height);
+                                }
+
+                                for (x, dot) in positioned {
+                                    // Use shared rendering from babel
+                                    let ring_color =
+                                        dot.ring_color.as_deref().map(babel::Rgb::from_hex);
+                                    if let Some(ring_color) = ring_color {
+                                        if dot.ring_intensity > 0.01 {
+                                            let ring_radius =
+                                                dot_radius * (1.0 + dot.ring_intensity * 0.5);
+                                            let ring_alpha = dot.ring_intensity * 0.4;
+                                            ctx.set_source_rgba(
+                                                ring_color.r,
+                                                ring_color.g,
+                                                ring_color.b,
+                                                ring_alpha,
+                                            );
+                                            ctx.arc(
+                                                x,
+                                                center_y,
+                                                ring_radius,
+                                                0.0,
+                                                std::f64::consts::TAU,
+                                            );
+                                            ctx.fill().ok();
+                                        }
+                                    }
+                                    let style = babel::DotStyle {
+                                        color: babel::Rgb::from_hex(&dot.color),
+                                        ring_intensity: if ring_color.is_some() {
+                                            0.0
+                                        } else {
+                                            dot.ring_intensity
+                                        },
                                         scale: dot.scale,
                                         ..Default::default()
                                     };
-                                    claude_babel::render::render_dot(ctx, x, center_y, dot_radius, &style);
-
-                                    x += dot_spacing;
+                                    babel::render::render_dot(ctx, x, center_y, dot_radius, &style);
                                 }
 
                                 glib::Propagation::Proceed
@@ -560,13 +663,16 @@ impl PanelWidget {
 
                             // Check if this item has a menu or click command
                             let item_menu = output.menu.clone();
-                            let item_click = output.txtclick_cmd.clone()
+                            let item_click = output
+                                .txtclick_cmd
+                                .clone()
                                 .or_else(|| output.click_cmd.clone())
                                 .or_else(|| output.iconclick_cmd.clone());
 
                             // For items with left-trigger menus, use actual gtk::Button
                             // This provides proper button styling and click behavior
-                            let is_left_trigger = item_menu.as_ref()
+                            let is_left_trigger = item_menu
+                                .as_ref()
                                 .map(|m| m.trigger == MenuTrigger::Left)
                                 .unwrap_or(false);
 
@@ -626,7 +732,8 @@ impl PanelWidget {
                                         3 => {
                                             // Right click shows menu
                                             if let Some(ref menu) = menu_for_handler {
-                                                let gtk_menu = ContextMenu::build(menu, widget.upcast_ref());
+                                                let gtk_menu =
+                                                    ContextMenu::build(menu, widget.upcast_ref());
                                                 ContextMenu::popup(&gtk_menu, event);
                                             }
                                         }
@@ -683,7 +790,6 @@ impl PanelWidget {
                 "Rendered {} groups with per-group box containers",
                 state.config.groups.len()
             );
-
         } else {
             // No groups defined - render all items in config order (legacy behavior)
             // Hide group boxes, use single value_label
@@ -734,7 +840,8 @@ impl PanelWidget {
                         self.image.show();
                         break;
                     } else if let Some(ref icon) = output.icon {
-                        self.image.set_from_icon_name(Some(icon), gtk::IconSize::Button);
+                        self.image
+                            .set_from_icon_name(Some(icon), gtk::IconSize::Button);
                         if self.image.parent().is_none() {
                             self.content_box.pack_start(&self.image, false, false, 0);
                             self.content_box.reorder_child(&self.image, 0);
@@ -753,7 +860,8 @@ impl PanelWidget {
                     if let Some(value) = output.bar {
                         self.progress_bar.set_fraction(value as f64 / 100.0);
                         if self.progress_bar.parent().is_none() {
-                            self.content_box.pack_end(&self.progress_bar, false, false, 0);
+                            self.content_box
+                                .pack_end(&self.progress_bar, false, false, 0);
                         }
                         self.progress_bar.show();
                         break;
@@ -839,7 +947,8 @@ impl PanelWidget {
             }
             self.image.show();
         } else if let Some(ref icon) = output.icon {
-            self.image.set_from_icon_name(Some(icon), gtk::IconSize::Button);
+            self.image
+                .set_from_icon_name(Some(icon), gtk::IconSize::Button);
             if self.image.parent().is_none() {
                 self.content_box.pack_start(&self.image, false, false, 0);
                 self.content_box.reorder_child(&self.image, 0);
@@ -853,7 +962,8 @@ impl PanelWidget {
         if let Some(value) = output.bar {
             self.progress_bar.set_fraction(value as f64 / 100.0);
             if self.progress_bar.parent().is_none() {
-                self.content_box.pack_end(&self.progress_bar, false, false, 0);
+                self.content_box
+                    .pack_end(&self.progress_bar, false, false, 0);
             }
             self.progress_bar.show();
         } else {
@@ -866,7 +976,9 @@ impl PanelWidget {
         }
 
         // Click command
-        *self.click_cmd.borrow_mut() = output.txtclick_cmd.clone()
+        *self.click_cmd.borrow_mut() = output
+            .txtclick_cmd
+            .clone()
             .or_else(|| output.click_cmd.clone())
             .or_else(|| output.iconclick_cmd.clone());
 
@@ -909,46 +1021,48 @@ impl PanelWidget {
     ) {
         use crate::output::MenuTrigger;
 
-        self.event_box.connect_button_press_event(move |widget, event| {
-            let menu_opt = menu_def.borrow();
-            let menu_trigger = menu_opt.as_ref()
-                .map(|m| m.trigger.clone())
-                .unwrap_or(MenuTrigger::Right);
+        self.event_box
+            .connect_button_press_event(move |widget, event| {
+                let menu_opt = menu_def.borrow();
+                let menu_trigger = menu_opt
+                    .as_ref()
+                    .map(|m| m.trigger.clone())
+                    .unwrap_or(MenuTrigger::Right);
 
-            match event.button() {
-                1 => {
-                    // Left click
-                    if menu_trigger == MenuTrigger::Left {
-                        // Left-trigger menu: show menu on left click
-                        if let Some(ref menu) = *menu_opt {
-                            let gtk_menu = ContextMenu::build(menu, widget.upcast_ref());
-                            ContextMenu::popup(&gtk_menu, event);
-                        }
-                    } else {
-                        // Right-trigger menu: run command on left click
-                        if let Some(ref cmd) = *click_cmd.borrow() {
-                            CommandRunner::spawn_click(cmd);
-                        }
-                    }
-                }
-                3 => {
-                    // Right click
-                    if menu_trigger == MenuTrigger::Left {
-                        // Left-trigger menu: run command on right click (if any)
-                        if let Some(ref cmd) = *click_cmd.borrow() {
-                            CommandRunner::spawn_click(cmd);
-                        }
-                    } else {
-                        // Right-trigger menu: show menu on right click
-                        if let Some(ref menu) = *menu_opt {
-                            let gtk_menu = ContextMenu::build(menu, widget.upcast_ref());
-                            ContextMenu::popup(&gtk_menu, event);
+                match event.button() {
+                    1 => {
+                        // Left click
+                        if menu_trigger == MenuTrigger::Left {
+                            // Left-trigger menu: show menu on left click
+                            if let Some(ref menu) = *menu_opt {
+                                let gtk_menu = ContextMenu::build(menu, widget.upcast_ref());
+                                ContextMenu::popup(&gtk_menu, event);
+                            }
+                        } else {
+                            // Right-trigger menu: run command on left click
+                            if let Some(ref cmd) = *click_cmd.borrow() {
+                                CommandRunner::spawn_click(cmd);
+                            }
                         }
                     }
+                    3 => {
+                        // Right click
+                        if menu_trigger == MenuTrigger::Left {
+                            // Left-trigger menu: run command on right click (if any)
+                            if let Some(ref cmd) = *click_cmd.borrow() {
+                                CommandRunner::spawn_click(cmd);
+                            }
+                        } else {
+                            // Right-trigger menu: show menu on right click
+                            if let Some(ref menu) = *menu_opt {
+                                let gtk_menu = ContextMenu::build(menu, widget.upcast_ref());
+                                ContextMenu::popup(&gtk_menu, event);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            glib::Propagation::Proceed
-        });
+                glib::Propagation::Proceed
+            });
     }
 }

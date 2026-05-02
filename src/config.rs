@@ -9,10 +9,10 @@
 //! Each panel plugin instance stores only which monitor IDs it displays.
 //! Live reload: plugin watches monitors.toml and rebuilds Config on change.
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use anyhow::Result;
 
 // =============================================================================
 //  Ground Truth: MonitorsToml (from ~/Workspace/monitors.toml)
@@ -80,7 +80,9 @@ pub struct MonitorsMeta {
 }
 
 #[tracing::instrument]
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 /// Global defaults for post monitors - applied when per-monitor value not set
 #[derive(Debug, Clone, Deserialize)]
@@ -197,7 +199,6 @@ pub struct GroupDef {
 
     /// Display order (lower = earlier). Groups without order sort after ordered groups.
     pub order: Option<u32>,
-
     // --- Future fields (reserved, not yet implemented) ---
     // #[serde(default)]
     // pub icon: Option<String>,
@@ -212,7 +213,9 @@ pub struct GroupDef {
 }
 
 #[tracing::instrument]
-fn default_group_spacing() -> u32 { 8 }
+fn default_group_spacing() -> u32 {
+    8
+}
 
 /// Lane definition from TOML - defines a layout for a panel instance
 ///
@@ -244,7 +247,7 @@ impl<'de> Deserialize<'de> for LaneElement {
     where
         D: serde::Deserializer<'de>,
     {
-        use serde::de::{self, Visitor, SeqAccess};
+        use serde::de::{self, SeqAccess, Visitor};
 
         struct LaneElementVisitor;
 
@@ -287,17 +290,29 @@ impl<'de> Deserialize<'de> for LaneElement {
 
 // Defaults
 #[tracing::instrument]
-fn default_interval() -> u32 { 30000 }
+fn default_interval() -> u32 {
+    30000
+}
 #[tracing::instrument]
-fn default_post_color() -> String { "@system".to_string() }
+fn default_post_color() -> String {
+    "@system".to_string()
+}
 #[tracing::instrument]
-fn default_idle_color() -> String { "#555555".to_string() }
+fn default_idle_color() -> String {
+    "#555555".to_string()
+}
 #[tracing::instrument]
-fn default_blink_on() -> u32 { 400 }
+fn default_blink_on() -> u32 {
+    400
+}
 #[tracing::instrument]
-fn default_blink_off() -> u32 { 75 }
+fn default_blink_off() -> u32 {
+    75
+}
 #[tracing::instrument]
-fn default_debounce() -> u32 { 100 }
+fn default_debounce() -> u32 {
+    100
+}
 
 /// Resolve `@system` or `@theme_selected_bg_color` color references
 ///
@@ -408,40 +423,51 @@ impl MonitorsToml {
                 // Apply global defaults with per-monitor overrides
                 let defaults = &self.post_defaults;
                 // Return full prefixed ID to match group member references
-                return Some((monitor_id.to_string(), DataSource::Post {
-                    channel: channel.to_string(),
-                    label: def.label.clone(),
-                    icon: None,
-                    // Resolve @system and @theme_selected_bg_color to actual hex colors
-                    default_color: resolve_color(&def.default_color),
-                    idle_color: resolve_color(&def.idle_color),
-                    blink_on_ms: def.blink_on_ms.unwrap_or(defaults.blink_on_ms),
-                    blink_off_ms: def.blink_off_ms.unwrap_or(defaults.blink_off_ms),
-                    fade_in_ms: def.fade_in_ms.unwrap_or(defaults.fade_in_ms),
-                    fade_out_ms: def.fade_out_ms.unwrap_or(defaults.fade_out_ms),
-                    fade_steps: def.fade_steps.unwrap_or(defaults.fade_steps),
-                    allow_caller_timing: def.allow_caller_timing.unwrap_or(defaults.allow_caller_timing),
-                }));
+                return Some((
+                    monitor_id.to_string(),
+                    DataSource::Post {
+                        channel: channel.to_string(),
+                        label: def.label.clone(),
+                        icon: None,
+                        // Resolve @system and @theme_selected_bg_color to actual hex colors
+                        default_color: resolve_color(&def.default_color),
+                        idle_color: resolve_color(&def.idle_color),
+                        blink_on_ms: def.blink_on_ms.unwrap_or(defaults.blink_on_ms),
+                        blink_off_ms: def.blink_off_ms.unwrap_or(defaults.blink_off_ms),
+                        fade_in_ms: def.fade_in_ms.unwrap_or(defaults.fade_in_ms),
+                        fade_out_ms: def.fade_out_ms.unwrap_or(defaults.fade_out_ms),
+                        fade_steps: def.fade_steps.unwrap_or(defaults.fade_steps),
+                        allow_caller_timing: def
+                            .allow_caller_timing
+                            .unwrap_or(defaults.allow_caller_timing),
+                    },
+                ));
             }
         }
 
         if let Some(id) = monitor_id.strip_prefix("command.") {
             if let Some(def) = self.command.get(id) {
                 // Return full prefixed ID to match group member references
-                return Some((monitor_id.to_string(), DataSource::Command {
-                    command: def.command.clone(),
-                    interval_ms: def.interval_ms,
-                }));
+                return Some((
+                    monitor_id.to_string(),
+                    DataSource::Command {
+                        command: def.command.clone(),
+                        interval_ms: def.interval_ms,
+                    },
+                ));
             }
         }
 
         if let Some(id) = monitor_id.strip_prefix("file.") {
             if let Some(def) = self.file.get(id) {
                 // Return full prefixed ID to match group member references
-                return Some((monitor_id.to_string(), DataSource::File {
-                    path: def.path.clone(),
-                    debounce_ms: def.debounce_ms,
-                }));
+                return Some((
+                    monitor_id.to_string(),
+                    DataSource::File {
+                        path: def.path.clone(),
+                        debounce_ms: def.debounce_ms,
+                    },
+                ));
             }
         }
 
@@ -562,7 +588,6 @@ pub struct Group {
 
     /// Display order (lower = earlier). None sorts after numbered groups.
     pub order: Option<u32>,
-
     // --- Future fields (TODO: implement when needed) ---
     // pub icon: Option<String>,
     // pub tooltip: Option<String>,
@@ -597,7 +622,10 @@ impl Config {
             if let Some(lane) = toml.lane.get(lane_name) {
                 return Self::build_from_lane(toml, instance, lane_name, lane);
             } else {
-                tracing::warn!("Lane '{}' not found in monitors.toml, falling back to groups", lane_name);
+                tracing::warn!(
+                    "Lane '{}' not found in monitors.toml, falling back to groups",
+                    lane_name
+                );
             }
         }
 
@@ -611,7 +639,12 @@ impl Config {
     /// - Group: array of monitor IDs
     /// - Spacer: number (pixels after previous group)
     #[tracing::instrument(skip_all)]
-    fn build_from_lane(toml: &MonitorsToml, instance: &InstanceConfig, lane_name: &str, lane: &LaneDef) -> Self {
+    fn build_from_lane(
+        toml: &MonitorsToml,
+        instance: &InstanceConfig,
+        lane_name: &str,
+        lane: &LaneDef,
+    ) -> Self {
         let mut items = Vec::new();
         let mut groups = Vec::new();
         let mut group_idx = 0;
@@ -664,7 +697,8 @@ impl Config {
         }
 
         // Resolve all monitor IDs from all groups
-        let all_monitor_ids: Vec<String> = groups.iter()
+        let all_monitor_ids: Vec<String> = groups
+            .iter()
             .flat_map(|g| g.members.iter().cloned())
             .collect();
 
@@ -715,7 +749,9 @@ impl Config {
         }
 
         // Resolve groups from TOML (deprecated)
-        let mut groups: Vec<Group> = toml.group.iter()
+        let mut groups: Vec<Group> = toml
+            .group
+            .iter()
             .map(|(name, def)| Group {
                 id: name.clone(),
                 members: def.members.clone(),
@@ -726,13 +762,11 @@ impl Config {
             .collect();
 
         // Sort groups by order field (lower = earlier), then alphabetically
-        groups.sort_by(|a, b| {
-            match (a.order, b.order) {
-                (Some(ao), Some(bo)) => ao.cmp(&bo),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => a.id.cmp(&b.id),
-            }
+        groups.sort_by(|a, b| match (a.order, b.order) {
+            (Some(ao), Some(bo)) => ao.cmp(&bo),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.id.cmp(&b.id),
         });
 
         tracing::debug!(
@@ -797,26 +831,16 @@ pub struct MonitorItem {
 #[derive(Debug, Clone)]
 pub enum DataSource {
     /// Run a command on an interval
-    Command {
-        command: String,
-        interval_ms: u32,
-    },
+    Command { command: String, interval_ms: u32 },
 
     /// Poll a file for changes
-    File {
-        path: String,
-        debounce_ms: u32,
-    },
+    File { path: String, debounce_ms: u32 },
 
     /// Read from a Unix socket
-    Socket {
-        path: String,
-    },
+    Socket { path: String },
 
     /// Read from a named pipe/FIFO
-    Fifo {
-        path: String,
-    },
+    Fifo { path: String },
 
     /// Subscribe to D-Bus signal
     Dbus {
@@ -930,10 +954,14 @@ pub enum LegacyDataSource {
 }
 
 #[tracing::instrument]
-fn default_fade_steps() -> u32 { 30 }
+fn default_fade_steps() -> u32 {
+    30
+}
 
 #[tracing::instrument]
-fn default_bus() -> String { "session".to_string() }
+fn default_bus() -> String {
+    "session".to_string()
+}
 
 impl Default for LegacyConfig {
     #[tracing::instrument]
@@ -954,18 +982,26 @@ impl From<LegacyConfig> for Config {
     #[tracing::instrument(skip_all)]
     fn from(legacy: LegacyConfig) -> Self {
         Config {
-            items: legacy.items.into_iter().map(|item| MonitorItem {
-                id: item.id,
-                source: item.source.into(),
-                format: item.format,
-            }).collect(),
-            groups: legacy.groups.into_iter().map(|g| Group {
-                id: g.id,
-                members: g.members,
-                spacing: g.spacing,
-                item_spacing: None,  // Legacy format doesn't have item_spacing
-                order: None,  // Legacy format doesn't have explicit ordering
-            }).collect(),
+            items: legacy
+                .items
+                .into_iter()
+                .map(|item| MonitorItem {
+                    id: item.id,
+                    source: item.source.into(),
+                    format: item.format,
+                })
+                .collect(),
+            groups: legacy
+                .groups
+                .into_iter()
+                .map(|g| Group {
+                    id: g.id,
+                    members: g.members,
+                    spacing: g.spacing,
+                    item_spacing: None, // Legacy format doesn't have item_spacing
+                    order: None,        // Legacy format doesn't have explicit ordering
+                })
+                .collect(),
             use_label: legacy.use_label,
             label: legacy.label,
             font: legacy.font,
@@ -978,18 +1014,52 @@ impl From<LegacyDataSource> for DataSource {
     #[tracing::instrument(skip_all)]
     fn from(legacy: LegacyDataSource) -> Self {
         match legacy {
-            LegacyDataSource::Command { command, interval_ms } =>
-                DataSource::Command { command, interval_ms },
-            LegacyDataSource::File { path, debounce_ms } =>
-                DataSource::File { path, debounce_ms },
-            LegacyDataSource::Socket { path } =>
-                DataSource::Socket { path },
-            LegacyDataSource::Fifo { path } =>
-                DataSource::Fifo { path },
-            LegacyDataSource::Dbus { bus, path, interface, signal } =>
-                DataSource::Dbus { bus, path, interface, signal },
-            LegacyDataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms, fade_in_ms, fade_out_ms, fade_steps, allow_caller_timing } =>
-                DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms, fade_in_ms, fade_out_ms, fade_steps, allow_caller_timing },
+            LegacyDataSource::Command {
+                command,
+                interval_ms,
+            } => DataSource::Command {
+                command,
+                interval_ms,
+            },
+            LegacyDataSource::File { path, debounce_ms } => DataSource::File { path, debounce_ms },
+            LegacyDataSource::Socket { path } => DataSource::Socket { path },
+            LegacyDataSource::Fifo { path } => DataSource::Fifo { path },
+            LegacyDataSource::Dbus {
+                bus,
+                path,
+                interface,
+                signal,
+            } => DataSource::Dbus {
+                bus,
+                path,
+                interface,
+                signal,
+            },
+            LegacyDataSource::Post {
+                channel,
+                label,
+                icon,
+                default_color,
+                idle_color,
+                blink_on_ms,
+                blink_off_ms,
+                fade_in_ms,
+                fade_out_ms,
+                fade_steps,
+                allow_caller_timing,
+            } => DataSource::Post {
+                channel,
+                label,
+                icon,
+                default_color,
+                idle_color,
+                blink_on_ms,
+                blink_off_ms,
+                fade_in_ms,
+                fade_out_ms,
+                fade_steps,
+                allow_caller_timing,
+            },
         }
     }
 }
@@ -999,16 +1069,24 @@ impl From<Config> for LegacyConfig {
     #[tracing::instrument(skip_all)]
     fn from(config: Config) -> Self {
         LegacyConfig {
-            items: config.items.into_iter().map(|item| LegacyMonitorItem {
-                id: item.id,
-                source: item.source.into(),
-                format: item.format,
-            }).collect(),
-            groups: config.groups.into_iter().map(|g| LegacyGroup {
-                id: g.id,
-                members: g.members,
-                spacing: g.spacing,
-            }).collect(),
+            items: config
+                .items
+                .into_iter()
+                .map(|item| LegacyMonitorItem {
+                    id: item.id,
+                    source: item.source.into(),
+                    format: item.format,
+                })
+                .collect(),
+            groups: config
+                .groups
+                .into_iter()
+                .map(|g| LegacyGroup {
+                    id: g.id,
+                    members: g.members,
+                    spacing: g.spacing,
+                })
+                .collect(),
             use_label: config.use_label,
             label: config.label,
             font: config.font,
@@ -1021,18 +1099,52 @@ impl From<DataSource> for LegacyDataSource {
     #[tracing::instrument(skip_all)]
     fn from(source: DataSource) -> Self {
         match source {
-            DataSource::Command { command, interval_ms } =>
-                LegacyDataSource::Command { command, interval_ms },
-            DataSource::File { path, debounce_ms } =>
-                LegacyDataSource::File { path, debounce_ms },
-            DataSource::Socket { path } =>
-                LegacyDataSource::Socket { path },
-            DataSource::Fifo { path } =>
-                LegacyDataSource::Fifo { path },
-            DataSource::Dbus { bus, path, interface, signal } =>
-                LegacyDataSource::Dbus { bus, path, interface, signal },
-            DataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms, fade_in_ms, fade_out_ms, fade_steps, allow_caller_timing } =>
-                LegacyDataSource::Post { channel, label, icon, default_color, idle_color, blink_on_ms, blink_off_ms, fade_in_ms, fade_out_ms, fade_steps, allow_caller_timing },
+            DataSource::Command {
+                command,
+                interval_ms,
+            } => LegacyDataSource::Command {
+                command,
+                interval_ms,
+            },
+            DataSource::File { path, debounce_ms } => LegacyDataSource::File { path, debounce_ms },
+            DataSource::Socket { path } => LegacyDataSource::Socket { path },
+            DataSource::Fifo { path } => LegacyDataSource::Fifo { path },
+            DataSource::Dbus {
+                bus,
+                path,
+                interface,
+                signal,
+            } => LegacyDataSource::Dbus {
+                bus,
+                path,
+                interface,
+                signal,
+            },
+            DataSource::Post {
+                channel,
+                label,
+                icon,
+                default_color,
+                idle_color,
+                blink_on_ms,
+                blink_off_ms,
+                fade_in_ms,
+                fade_out_ms,
+                fade_steps,
+                allow_caller_timing,
+            } => LegacyDataSource::Post {
+                channel,
+                label,
+                icon,
+                default_color,
+                idle_color,
+                blink_on_ms,
+                blink_off_ms,
+                fade_in_ms,
+                fade_out_ms,
+                fade_steps,
+                allow_caller_timing,
+            },
         }
     }
 }
@@ -1064,7 +1176,12 @@ impl Config {
         }
 
         if let Ok(output) = Command::new("xfconf-query")
-            .args(["-c", "xfce4-panel", "-p", &format!("{}/update-period", base)])
+            .args([
+                "-c",
+                "xfce4-panel",
+                "-p",
+                &format!("{}/update-period", base),
+            ])
             .output()
         {
             if output.status.success() {
@@ -1077,7 +1194,10 @@ impl Config {
         if !command.is_empty() {
             config.items.push(MonitorItem {
                 id: "imported".to_string(),
-                source: DataSource::Command { command, interval_ms },
+                source: DataSource::Command {
+                    command,
+                    interval_ms,
+                },
                 format: None,
             });
         }
@@ -1097,7 +1217,9 @@ impl Config {
             .output()
         {
             if output.status.success() {
-                let val = String::from_utf8_lossy(&output.stdout).trim().to_lowercase();
+                let val = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .to_lowercase();
                 config.use_label = val == "true" || val == "1";
             }
         }

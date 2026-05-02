@@ -37,6 +37,11 @@ notify = "6"
 # D-Bus
 zbus = "4"
 
+# Workspace state from the window manager. Richmon owns active-workspace truth
+# for display semantics; monitor providers only emit domain facts like a dot's
+# workspace, not colors or styling for active backgrounds.
+wnck-rs = { path = "../wnck-rs" }
+
 # XML parsing
 quick-xml = "0.31"
 
@@ -51,14 +56,15 @@ anyhow = "1"
 # Sink: journald (view with: journalctl -t richmon)
 # Level: Centralized ~/Workspace/Data/logging.json, hot-reloaded on SIGHUP
 tracing = "0.1"
-spaceship-std = { version = "0.1", path = "../../Lib/spaceship-std" }
+spaceship-std = { version = "0.2", path = "../spaceship-std" }
 
-# Claude-babel for shared indicator rendering (cairo dots with ring glow)
-claude-babel = { path = "../../Daemons/claude-babel" }
+# Babel for shared indicator rendering (cairo dots with ring glow).
+# Richmon is a GTK panel client, so it explicitly requests GTK/Cairo rendering.
+babel = { path = "../babel", default-features = false, features = ["gtk-render"] }
 
 # Widget introspection - exposes widget tree via socket for debugging
 # Query with: gtk-introspect richmon
-gtk-introspection = { version = "0.1", path = "../../Lib/gtk-introspection" }
+gtk-introspection = { version = "0.1", path = "../gtk-introspection" }
 
 # Serialization (JSON config for legacy, TOML for ground truth)
 serde = { version = "1", features = ["derive"] }

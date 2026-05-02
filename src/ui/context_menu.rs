@@ -5,8 +5,8 @@
 
 use gtk::prelude::*;
 
-use crate::output::{MenuDef, MenuItem};
 use crate::exec::CommandRunner;
+use crate::output::{MenuDef, MenuItem};
 
 /// Context menu builder
 ///
@@ -45,7 +45,12 @@ impl ContextMenu {
     #[tracing::instrument(skip(menu))]
     fn build_menu_item(menu: &gtk::Menu, item: &MenuItem) {
         match item {
-            MenuItem::Action { label, cmd, icon, confirm } => {
+            MenuItem::Action {
+                label,
+                cmd,
+                icon,
+                confirm,
+            } => {
                 // Create menu item with label
                 // Note: GTK3 rust bindings don't expose ImageMenuItem,
                 // so we use a Box with Image + Label for icons
@@ -53,10 +58,7 @@ impl ContextMenu {
                     let item = gtk::MenuItem::new();
                     let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 6);
 
-                    let image = gtk::Image::from_icon_name(
-                        Some(icon_name),
-                        gtk::IconSize::Menu,
-                    );
+                    let image = gtk::Image::from_icon_name(Some(icon_name), gtk::IconSize::Menu);
                     let label_widget = gtk::Label::new(Some(label));
                     label_widget.set_halign(gtk::Align::Start);
 

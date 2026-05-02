@@ -5,14 +5,15 @@
 //! This crate is compiled as a cdylib and loaded by XFCE4 panel.
 //! The entry point is the `constructor` function called by the C shim.
 
-mod xfce;
 mod app;
 mod config;
-mod output;
 mod exec;
+mod output;
 mod ui;
+mod wnck;
+mod xfce;
 
-use xfce::{XfcePanelPluginPointer, XfcePanelPlugin};
+use xfce::{XfcePanelPlugin, XfcePanelPluginPointer};
 
 /// Entry point called by XFCE panel via C shim
 ///
@@ -31,6 +32,8 @@ pub extern "C" fn constructor(pointer: XfcePanelPluginPointer) {
         tracing::error!("Failed to initialize GTK");
         return;
     }
+
+    wnck::init();
 
     // Wrap the raw pointer
     let plugin = XfcePanelPlugin::from_raw(pointer);

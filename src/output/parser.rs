@@ -7,8 +7,8 @@
 //! like <span font='FontAwesome'>...</span>. This is extracted via regex before
 //! XML parsing to avoid the XML parser consuming pango tags.
 
-use quick_xml::Reader;
 use quick_xml::events::Event;
+use quick_xml::Reader;
 
 use super::elements::*;
 
@@ -117,8 +117,12 @@ impl Parser {
 
                     match tag.as_str() {
                         // Use pre-extracted content for txt/tool to preserve pango markup
-                        "txt" => result.text = txt_content.clone().or_else(|| Some(text_buf.clone())),
-                        "tool" => result.tooltip = tool_content.clone().or_else(|| Some(text_buf.clone())),
+                        "txt" => {
+                            result.text = txt_content.clone().or_else(|| Some(text_buf.clone()))
+                        }
+                        "tool" => {
+                            result.tooltip = tool_content.clone().or_else(|| Some(text_buf.clone()))
+                        }
                         "img" => result.image = Some(text_buf.clone()),
                         "icon" => result.icon = Some(text_buf.clone()),
                         "bar" => {
@@ -182,8 +186,16 @@ impl Parser {
         }
 
         match stream_type.as_str() {
-            "file" => Some(StreamDef::File { path, debounce_ms: debounce }),
-            "dbus" => Some(StreamDef::Dbus { bus, path, interface, signal }),
+            "file" => Some(StreamDef::File {
+                path,
+                debounce_ms: debounce,
+            }),
+            "dbus" => Some(StreamDef::Dbus {
+                bus,
+                path,
+                interface,
+                signal,
+            }),
             "socket" => Some(StreamDef::Socket { path }),
             "fifo" => Some(StreamDef::Fifo { path }),
             _ => None,
@@ -268,7 +280,10 @@ impl Parser {
     /// - `<menu>` or `<menu trigger="right">`: right-click opens menu (default)
     /// - `<menu trigger="left">` or `<menu trigger="click">`: left-click opens menu
     #[tracing::instrument(skip(reader, start))]
-    fn parse_menu(reader: &mut Reader<&[u8]>, start: &quick_xml::events::BytesStart) -> Option<MenuDef> {
+    fn parse_menu(
+        reader: &mut Reader<&[u8]>,
+        start: &quick_xml::events::BytesStart,
+    ) -> Option<MenuDef> {
         use super::elements::MenuTrigger;
 
         // Parse trigger attribute
@@ -317,7 +332,12 @@ impl Parser {
                             }
                         }
 
-                        items.push(MenuItem::Action { label, cmd, icon, confirm });
+                        items.push(MenuItem::Action {
+                            label,
+                            cmd,
+                            icon,
+                            confirm,
+                        });
                     } else if tag == "submenu" {
                         let mut label = String::new();
                         for attr in e.attributes().flatten() {
@@ -327,7 +347,10 @@ impl Parser {
                             }
                         }
                         let sub_items = Self::parse_menu_items(reader, "submenu");
-                        items.push(MenuItem::Submenu { label, items: sub_items });
+                        items.push(MenuItem::Submenu {
+                            label,
+                            items: sub_items,
+                        });
                     }
                 }
                 Ok(Event::Empty(e)) => {
@@ -354,7 +377,12 @@ impl Parser {
                             }
                         }
 
-                        items.push(MenuItem::Action { label, cmd, icon, confirm });
+                        items.push(MenuItem::Action {
+                            label,
+                            cmd,
+                            icon,
+                            confirm,
+                        });
                     }
                 }
                 Ok(Event::End(e)) => {
