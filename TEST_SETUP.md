@@ -3,7 +3,7 @@
 ## Current Configuration
 
 **Plugin ID**: 21
-**Config File**: `/home/nuck/.config/xfce4/panel/richmon-21.json`
+**Config File**: `~/.config/xfce4/panel/richmon-21.json`
 
 ## Test Items
 

@@ -299,7 +299,7 @@ This demonstrates:
 
 ### Implementation Details
 
-Context menus are implemented in `/home/nuck/Workspace/Plugins/xfce4-panel-richmon/src/ui/context_menu.rs`:
+Context menus are implemented in `~/Workspace/Plugins/xfce4-panel-richmon/src/ui/context_menu.rs`:
 
 1. **Parsing**: The `Parser` in `src/output/parser.rs` extracts `<menu>` tags into `MenuDef` structures
 2. **Storage**: `PanelWidget` stores the current `MenuDef` in a `Rc<RefCell<Option<MenuDef>>>`
