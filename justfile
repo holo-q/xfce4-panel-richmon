@@ -1,4 +1,4 @@
-# Richmon - XFCE4 Panel Plugin
+# Richmon - Hobar Panel Plugin
 #
 # BUILD ARCHITECTURE:
 # Rustc's cdylib hides C symbols, but XFCE panel needs xfce_panel_module_construct

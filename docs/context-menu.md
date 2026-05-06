@@ -1,6 +1,6 @@
 # Context Menu Support
 
-One of the key differentiators of xfce4-panel-richmon from genmon is the ability to display rich context menus on right-click. This feature allows you to create interactive panels with multiple actions accessible through a familiar right-click interface.
+One of the key differentiators of hobar-richmon from genmon is the ability to display rich context menus on right-click. This feature allows you to create interactive panels with multiple actions accessible through a familiar right-click interface.
 
 ## Overview
 
@@ -299,7 +299,7 @@ This demonstrates:
 
 ### Implementation Details
 
-Context menus are implemented in `~/Workspace/Plugins/xfce4-panel-richmon/src/ui/context_menu.rs`:
+Context menus are implemented in `src/ui/context_menu.rs`:
 
 1. **Parsing**: The `Parser` in `src/output/parser.rs` extracts `<menu>` tags into `MenuDef` structures
 2. **Storage**: `PanelWidget` stores the current `MenuDef` in a `Rc<RefCell<Option<MenuDef>>>`

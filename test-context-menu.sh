@@ -2,7 +2,7 @@
 # Test script demonstrating richmon context menu support
 #
 # This script shows how to use the <menu> tag to create right-click
-# context menus in the xfce4-panel-richmon plugin.
+# context menus in the hobar-richmon plugin.
 #
 # Features demonstrated:
 # - Simple menu items with commands

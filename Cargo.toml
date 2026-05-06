@@ -1,11 +1,11 @@
 [package]
-name = "xfce4-panel-richmon"
+name = "hobar-richmon"
 version = "0.1.0"
 edition = "2021"
 authors = ["nuck"]
-description = "Rich XFCE4 panel plugin - genmon replacement with context menus, popovers, and live streaming"
+description = "Rich hobar panel plugin - genmon replacement with context menus, popovers, and live streaming"
 license = "GPL-2.0-or-later"
-repository = "https://github.com/nuck/xfce4-panel-richmon"
+repository = "https://github.com/holo-q/hobar-richmon"
 
 [lib]
 name = "richmon"  # Keep lib name for .so compatibility

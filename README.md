@@ -1,6 +1,6 @@
-# xfce4-panel-richmon
+# hobar-richmon
 
-Rich XFCE4 panel plugin — a modern replacement for `xfce4-genmon-plugin` with
+Rich hobar panel plugin — a modern replacement for `xfce4-genmon-plugin` with
 context menus, file-watch IPC, D-Bus sources, popovers, and live indicator
 streaming. Written in Rust against the GTK3 XFCE panel ABI.
 
